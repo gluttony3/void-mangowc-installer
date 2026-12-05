@@ -389,7 +389,7 @@ mangowc-nk
 scenefx-nk
 noctalia
 helium-browser-bin
-kitty
+foot
 Thunar
 thunar-volman
 tumbler
@@ -595,24 +595,43 @@ if [[ -f /mnt/etc/mango/config.conf ]]; then
     cp /mnt/etc/mango/config.conf "$USER_HOME/.config/mango/config.conf"
 else
     touch "$USER_HOME/.config/mango/config.conf"
+    # В дефолтном конфиге пакета mangowc-nk переключение столов колесиком
+    # (Super+Wheel) уже прописано через axisbind — если конфига пакета нет,
+    # добавляем эти бинды сами, чтобы колесико работало в любом случае.
+    cat >> "$USER_HOME/.config/mango/config.conf" <<'WHEELEOF'
+axisbind=SUPER,UP,viewtoleft_have_client
+axisbind=SUPER,DOWN,viewtoright_have_client
+WHEELEOF
 fi
 
 cat >> "$USER_HOME/.config/mango/config.conf" <<'EOF'
 
 # === АВТОЗАПУСК ОКРУЖЕНИЯ (NOCTALIA + СЛУЖБЫ) ===
-exec-once = /usr/libexec/polkit-gnome-authentication-agent-1
-exec-once = noctalia
-exec-once = ~/.local/bin/auto-display.sh
-exec-once = ~/.local/bin/first-boot-setup.sh
+exec_once=/usr/libexec/polkit-gnome-authentication-agent-1
+exec_once=noctalia
+exec_once=~/.local/bin/auto-display.sh
+exec_once=~/.local/bin/first-boot-setup.sh
 
-# === БАЗОВЫЕ ГОРЯЧИЕ КЛАВИШИ ===
-bind = SUPER, Return, spawn, kitty
-bind = SUPER, E, spawn, thunar
-bind = SUPER, B, spawn, helium-browser
-bind = SUPER, Q, killclient
-bind = SUPER, F, togglefullscreen
-bind = SUPER, Space, togglefloating
-bind = , Print, spawn, grim -g "$(slurp)" - | satty -f -
+# === ГОРЯЧИЕ КЛАВИШИ ===
+bind=SUPER,T,spawn,foot
+bind=SUPER,B,spawn,heuminum-browser
+bind=SUPER,Q,killclient
+bind=SUPER,F,togglefullscreen
+bind=SUPER,space,togglefloating
+bind=NONE,Print,spawn_shell,grim -g "$(slurp)" - | satty -f -
+
+# Рабочие столы: всего 4 (tag_num), переключение Super+1..4, перенос окна Super+Shift+1..4.
+# Переключение столов колесиком (Super+Wheel) уже прописано в дефолтном конфиге
+# пакета mangowc-nk: axisbind=SUPER,UP/DOWN,viewtoleft/right_have_client.
+tag_num=4
+bind=SUPER,1,view,1,0
+bind=SUPER,2,view,2,0
+bind=SUPER,3,view,3,0
+bind=SUPER,4,view,4,0
+bind=SUPER+SHIFT,1,tag,1,0
+bind=SUPER+SHIFT,2,tag,2,0
+bind=SUPER+SHIFT,3,tag,3,0
+bind=SUPER+SHIFT,4,tag,4,0
 EOF
 
 # Скрипт автоопределения максимального разрешения и герцовки мониторов через wlr-randr
@@ -677,7 +696,7 @@ cat > "$USER_HOME/.local/bin/first-boot-setup.sh" <<EOF
 FLAG="\$HOME/.config/.first_boot_done"
 [[ -f "\$FLAG" ]] && exit 0
 
-kitty --title "Первичная настройка Flatpak, Gear Lever и NixGL..." bash -c '
+foot --title "Первичная настройка Flatpak, Gear Lever и NixGL..." bash -c '
 echo "=== [1/3] Подключение Flathub и установка Gear Lever (для AppImage) ==="
 until flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; do sleep 5; done
 until flatpak install -y flathub it.mijorus.gearlever; do sleep 5; done
@@ -715,7 +734,7 @@ echo -e "${GREEN}${BOLD}========================================================
 echo -e "После перезагрузки:"
 echo -e "  1. Вы автоматически попадете в сессию MangoWM + Noctalia."
 echo -e "  2. Откроется окно первичной фоновой донастройки Flathub, Gear Lever и nixGL."
-echo -e "  3. Горячие клавиши: ${CYAN}Super+Enter${NC} (терминал), ${CYAN}Super+B${NC} (браузер Helium), ${CYAN}Super+E${NC} (файлы), ${CYAN}Print${NC} (скриншот)."
+echo -e "  3. Горячие клавиши: ${CYAN}Super+T${NC} (терминал foot), ${CYAN}Super+B${NC} (браузер Helium), ${CYAN}Super+1..4${NC} (рабочие столы), ${CYAN}Super+колесико${NC} (столы колесиком), ${CYAN}Print${NC} (скриншот)."
 echo -e "  4. Для настройки тем, иконок и курсоров запустите в терминале: ${CYAN}nwg-look${NC} или ${CYAN}qt6ct${NC}.\n"
 
 read -rp "Перезагрузить компьютер прямо сейчас? [Y/n]: " REBOOT_NOW
