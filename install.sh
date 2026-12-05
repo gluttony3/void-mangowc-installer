@@ -234,9 +234,11 @@ sgdisk --zap-all "$TARGET_DISK"
 if [[ "$TARGET_DISK" =~ (nvme|mmcblk) ]]; then
     PART1="${TARGET_DISK}p1"
     PART2="${TARGET_DISK}p2"
+    PART3="${TARGET_DISK}p3"
 else
     PART1="${TARGET_DISK}1"
     PART2="${TARGET_DISK}2"
+    PART3="${TARGET_DISK}3"
 fi
 
 if [[ "$BOOT_MODE" == "UEFI" ]]; then
@@ -249,21 +251,28 @@ if [[ "$BOOT_MODE" == "UEFI" ]]; then
 
     log "Форматирование EFI-раздела ($PART1) в FAT32..."
     mkfs.vfat -F32 "$PART1"
+    ROOT_PART="$PART2"
 else
-    # Используем GPT + BIOS Boot Partition (2 MiB) — самый современный способ для Legacy BIOS
+    # Используем GPT + BIOS Boot (2 MiB) + отдельный /boot (1 GiB ext4 в начале диска),
+    # чтобы GRUB 2.12 на Legacy BIOS не упирался в границы BIOS LBA и XFS ("attempt to read or write outside of partition")
     parted -s "$TARGET_DISK" mklabel gpt
     parted -s "$TARGET_DISK" mkpart primary 1MiB 3MiB
     parted -s "$TARGET_DISK" set 1 bios_grub on
-    parted -s "$TARGET_DISK" mkpart primary 3MiB 100%
+    parted -s "$TARGET_DISK" mkpart primary ext4 3MiB 1027MiB
+    parted -s "$TARGET_DISK" mkpart primary 1027MiB 100%
     partprobe "$TARGET_DISK"
     sleep 2
+
+    log "Форматирование раздела /boot ($PART2) в ext4..."
+    mkfs.ext4 -F "$PART2"
+    ROOT_PART="$PART3"
 fi
 
-log "Форматирование корневого раздела ($PART2) в $FS_TYPE..."
+log "Форматирование корневого раздела ($ROOT_PART) в $FS_TYPE..."
 case "$FS_TYPE" in
     ext4)
-        mkfs.ext4 -F "$PART2"
-        mount "$PART2" /mnt
+        mkfs.ext4 -F "$ROOT_PART"
+        mount "$ROOT_PART" /mnt
         FS_TOOLS="e2fsprogs"
         ;;
     xfs)
@@ -274,29 +283,29 @@ case "$FS_TYPE" in
         # поэтому при установке на Legacy BIOS GRUB падал с
         # "grub-install: error: unknown filesystem."
         # Форматируем с явно выключенными фичами (см. NixOS/nixpkgs#538695).
-        mkfs.xfs -f -m metadir=0 -n parent=0 -i exchange=0 "$PART2"
-        if xfs_info "$PART2" | grep -qE 'parent=1|exchange=1|metadir=1'; then
-            log "ОШИБКА: раздел $PART2 всё ещё содержит фичи XFS, несовместимые с GRUB 2.12:"
-            xfs_info "$PART2"
+        mkfs.xfs -f -m metadir=0 -n parent=0 -i exchange=0 "$ROOT_PART"
+        if xfs_info "$ROOT_PART" | grep -qE 'parent=1|exchange=1|metadir=1'; then
+            log "ОШИБКА: раздел $ROOT_PART всё ещё содержит фичи XFS, несовместимые с GRUB 2.12:"
+            xfs_info "$ROOT_PART"
             exit 1
         fi
         log "XFS-фичи parent/exchange/metadir выключены — GRUB 2.12 сможет прочитать ФС."
-        mount "$PART2" /mnt
+        mount "$ROOT_PART" /mnt
         FS_TOOLS="xfsprogs"
         ;;
     btrfs)
-        mkfs.btrfs -f "$PART2"
-        mount "$PART2" /mnt
+        mkfs.btrfs -f "$ROOT_PART"
+        mount "$ROOT_PART" /mnt
         btrfs subvolume create /mnt/@
         btrfs subvolume create /mnt/@home
         btrfs subvolume create /mnt/@snapshots
         umount /mnt
 
         BTRFS_OPTS="rw,noatime,compress=zstd,ssd,space_cache=v2"
-        mount -o "$BTRFS_OPTS,subvol=@" "$PART2" /mnt
+        mount -o "$BTRFS_OPTS,subvol=@" "$ROOT_PART" /mnt
         mkdir -p /mnt/{home,.snapshots}
-        mount -o "$BTRFS_OPTS,subvol=@home" "$PART2" /mnt/home
-        mount -o "$BTRFS_OPTS,subvol=@snapshots" "$PART2" /mnt/.snapshots
+        mount -o "$BTRFS_OPTS,subvol=@home" "$ROOT_PART" /mnt/home
+        mount -o "$BTRFS_OPTS,subvol=@snapshots" "$ROOT_PART" /mnt/.snapshots
         FS_TOOLS="btrfs-progs"
         ;;
 esac
@@ -304,6 +313,10 @@ esac
 if [[ "$BOOT_MODE" == "UEFI" ]]; then
     mkdir -p /mnt/boot/efi
     mount "$PART1" /mnt/boot/efi
+else
+    [[ "$FS_TYPE" != "ext4" ]] && FS_TOOLS="$FS_TOOLS e2fsprogs"
+    mkdir -p /mnt/boot
+    mount "$PART2" /mnt/boot
 fi
 ok "Файловые системы смонтированы в /mnt"
 
@@ -407,6 +420,7 @@ qt5ct
 qt6ct
 adw-gtk3
 papirus-icon-theme
+terminus-font
 btop
 fastfetch
 flatpak
@@ -436,6 +450,16 @@ cat > /mnt/etc/locale.conf <<EOF
 LANG=$USER_LOCALE
 LC_COLLATE=C
 EOF
+
+# Тихая загрузка без спама ядра в консоль
+sed -i 's/GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"/GRUB_CMDLINE_LINUX_DEFAULT="quiet loglevel=3"/' /mnt/etc/default/grub
+
+# Кириллический шрифт для TTY и tuigreet (чтобы украинские/русские буквы не превращались в квадраты)
+if grep -qE '^#?FONT=' /mnt/etc/rc.conf; then
+    sed -i 's/^#\?FONT=.*/FONT="ter-v16n"/' /mnt/etc/rc.conf
+else
+    echo 'FONT="ter-v16n"' >> /mnt/etc/rc.conf
+fi
 
 # Отключение системного спикера (писка) навсегда
 mkdir -p /mnt/etc/modprobe.d
@@ -487,19 +511,45 @@ build-users-group = nixbld
 build-use-sandbox = false
 EOF
 
+# Обёртка запуска Niri: ждём D-Bus/seatd, гарантируем XDG_RUNTIME_DIR и стартуем пользовательский D-Bus
+cat > /mnt/usr/local/bin/niri-session <<'EOF'
+#!/bin/sh
+for _ in $(seq 1 50); do
+    [ -S /run/dbus/system_bus_socket ] && [ -S /run/seatd.sock ] && break
+    sleep 0.1
+done
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [ ! -d "$XDG_RUNTIME_DIR" ]; then
+    mkdir -p "$XDG_RUNTIME_DIR"
+    chmod 0700 "$XDG_RUNTIME_DIR"
+fi
+exec dbus-run-session niri --session
+EOF
+chmod +x /mnt/usr/local/bin/niri-session
+
+# greetd не должен стартовать до dbus и seatd, иначе pam_elogind и autologin падают в гонке
+mkdir -p /mnt/etc/sv/greetd
+cat > /mnt/etc/sv/greetd/run <<'EOF'
+#!/bin/sh
+exec 2>&1
+sv check dbus >/dev/null || exit 1
+sv check seatd >/dev/null || exit 1
+exec greetd
+EOF
+chmod +x /mnt/etc/sv/greetd/run
+
 # Настройка greetd + tuigreet с автологином в Niri
-# niri --session сам поднимает D-Bus сессию и импортирует окружение
 mkdir -p /mnt/etc/greetd
 cat > /mnt/etc/greetd/config.toml <<EOF
 [terminal]
 vt = 7
 
 [initial_session]
-command = "niri --session"
+command = "/usr/local/bin/niri-session"
 user = "$USERNAME"
 
 [default_session]
-command = "tuigreet --time --remember --cmd 'niri --session'"
+command = "tuigreet --time --remember --user-menu --asterisks --cmd '/usr/local/bin/niri-session'"
 user = "_greeter"
 EOF
 
@@ -535,8 +585,9 @@ useradd -m -G wheel,audio,video,input,_seatd,storage,optical,network,nixbld -s /
 usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USERNAME"
 
 # Включение сервисов runit
+# ВАЖНО: elogind НЕ включаем как runit-сервис — на Void он активируется через D-Bus,
+# иначе runsv перезапускает его каждую секунду со спамом "elogind is already running as PID ..."
 ln -sf /etc/sv/dbus /etc/runit/runsvdir/default/
-ln -sf /etc/sv/elogind /etc/runit/runsvdir/default/
 ln -sf /etc/sv/seatd /etc/runit/runsvdir/default/
 ln -sf /etc/sv/NetworkManager /etc/runit/runsvdir/default/
 ln -sf /etc/sv/bluetoothd /etc/runit/runsvdir/default/
