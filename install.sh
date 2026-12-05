@@ -650,17 +650,38 @@ input {
     }
 }
 
+// Отключаем клиентские рамки/скругления (CSD) у GTK/Qt-приложений
+prefer-no-csd
+
 layout {
+    // Отступы между окнами и от краёв экрана (как настроенный стиль Hyprland)
+    gaps 8
+    struts {
+        left 8
+        right 8
+        top 8
+        bottom 8
+    }
+
+    // Окна по умолчанию сразу на всю доступную ширину экрана (как в Hyprland),
+    // а не узкой колонкой по левому краю.
+    default-column-width { proportion 1.0; }
+
     focus-ring {
-        active-color   "#cdca75"
-        inactive-color "#14140c"
-        urgent-color   "#ffb4ab"
+        off
     }
     border {
+        width 2
         active-color   "#cdca75"
         inactive-color "#14140c"
         urgent-color   "#ffb4ab"
     }
+}
+
+// Острые углы у всех окон без скругления
+window-rule {
+    geometry-corner-radius 0
+    clip-to-geometry true
 }
 
 window-rule {
@@ -681,18 +702,15 @@ binds {
 
     // Приложения
     Mod+T hotkey-overlay-title="Open a Terminal: foot" { spawn "foot"; }
-    Mod+B hotkey-overlay-title="Open Browser: Helium" { spawn "helium-browser"; }
 
     // Окна
     Mod+Q { close-window; }
     Mod+F { fullscreen-window; }
-    Mod+Shift+F { maximize-column; }
-    Mod+V { toggle-window-floating; }
+    Mod+W { toggle-window-floating; }
     Mod+R { switch-preset-column-width; }
     Mod+Shift+R { switch-preset-column-width-back; }
     Mod+Minus { set-column-width "-10%"; }
     Mod+Equal { set-column-width "+10%"; }
-    Mod+D { toggle-overview; }
 
     // Навигация по окнам
     Mod+Left        { focus-column-left; }
@@ -713,20 +731,14 @@ binds {
     Mod+2 { focus-workspace 2; }
     Mod+3 { focus-workspace 3; }
     Mod+4 { focus-workspace 4; }
-    Mod+Shift+1 { move-window-to-workspace 1; }
-    Mod+Shift+2 { move-window-to-workspace 2; }
-    Mod+Shift+3 { move-window-to-workspace 3; }
-    Mod+Shift+4 { move-window-to-workspace 4; }
 
     // Переключение столов колесиком под зажатым Super
-    Mod+WheelScrollDown      cooldown-ms=150 { focus-workspace-down; }
-    Mod+WheelScrollUp        cooldown-ms=150 { focus-workspace-up; }
-    Mod+Ctrl+WheelScrollDown cooldown-ms=150 { move-column-to-workspace-down; }
-    Mod+Ctrl+WheelScrollUp   cooldown-ms=150 { move-column-to-workspace-up; }
+    Mod+WheelScrollDown cooldown-ms=150 { focus-workspace-down; }
+    Mod+WheelScrollUp   cooldown-ms=150 { focus-workspace-up; }
 
     // Noctalia
-    Mod+Space { spawn-sh "noctalia msg panel-toggle launcher"; }
-    Mod+S     { spawn-sh "noctalia msg panel-toggle control-center"; }
+    Mod+D { spawn-sh "noctalia msg panel-toggle launcher"; }
+    Mod+S { spawn-sh "noctalia msg panel-toggle control-center"; }
     Mod+Comma { spawn-sh "noctalia msg settings-toggle"; }
     Mod+Tab   { spawn-sh "noctalia msg window-switcher"; }
     Alt+Tab   { spawn-sh "noctalia msg window-switcher"; }
@@ -741,7 +753,7 @@ binds {
     Ctrl+Print { spawn-sh "grim - | satty -f -"; }
 
     // Выход из сессии (с подтверждением)
-    Mod+Shift+E { quit; }
+    Mod+E { quit; }
 }
 EOF
 sed -i "s|@USER_HOME@|/home/$USERNAME|g" "$USER_HOME/.config/niri/config.kdl"
@@ -839,7 +851,7 @@ echo -e "${GREEN}${BOLD}========================================================
 echo -e "После перезагрузки:"
 echo -e "  1. Вы автоматически попадете в сессию Niri + Noctalia."
 echo -e "  2. Откроется окно первичной фоновой донастройки Flathub, Gear Lever и nixGL."
-echo -e "  3. Горячие клавиши: ${CYAN}Super+T${NC} (терминал foot), ${CYAN}Super+B${NC} (браузер Helium), ${CYAN}Super+1..4${NC} (рабочие столы), ${CYAN}Super+колесико${NC} (столы колесиком), ${CYAN}Super+Space${NC} (лаунчер Noctalia), ${CYAN}Print${NC} (скриншот)."
+echo -e "  3. Горячие клавиши: ${CYAN}Super+T${NC} (терминал foot), ${CYAN}Super+1..4${NC} (рабочие столы), ${CYAN}Super+колесико${NC} (столы колесиком), ${CYAN}Super+D${NC} (лаунчер Noctalia), ${CYAN}Super+E${NC} (выход), ${CYAN}Print${NC} (скриншот)."
 echo -e "  4. Для настройки тем, иконок и курсоров запустите в терминале: ${CYAN}nwg-look${NC} или ${CYAN}qt6ct${NC}.\n"
 
 read -rp "Перезагрузить компьютер прямо сейчас? [Y/n]: " REBOOT_NOW
