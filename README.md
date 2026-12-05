@@ -41,7 +41,7 @@
 - **fish** как оболочка (безопасный перехват из `.bashrc`, чтобы не сломать greetd и `/etc/profile`)
 - **Nix** + Flakes + `nixGL` (обертка для графики) — донастраиваются при первом входе
 - **Flatpak** (Flathub) + **Gear Lever** для AppImage, **Podman** + **Distrobox** (официальным установщиком)
-- Noctalia (панель, трею, уведомления) + базовые горячие клавиши MangoWC + автонастройка мониторов (`wlr-randr`)
+- Noctalia (панель, системный трей, уведомления) + базовые горячие клавиши MangoWC + автонастройка мониторов (`wlr-randr`)
 - Темы GTK/Qt: `nwg-look`, `qt5ct`, `qt6ct`, тема `adw-gtk3-dark`, иконки `Papirus-Dark`
 - Навсегда отключается писк системного динамика (`pcspkr`, `snd_pcsp`)
 
@@ -89,7 +89,7 @@
 8. **Перезапись `nix.conf`** теряла настройки пакета Void (`build-users-group`, sandbox) — добавлены обратно
 9. **Симлинк `sudo → doas`** падал бы без каталога `/usr/local/bin` — добавлен `mkdir -p`
 
-Все89 пакетов из списка установки сверены с актуальными `repodata` официальных репозиториев Void (main/nonfree/multilib/multilib-nonfree) и репозитория Neko Void.
+Все 89 пакетов из списка установки сверены с актуальными `repodata` официальных репозиториев Void (main/nonfree/multilib/multilib-nonfree) и репозитория Neko Void.
 
 ---
 
