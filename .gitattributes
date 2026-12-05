@@ -1,0 +1,2 @@
+# Скрипты всегда с LF — иначе на Windows получится CRLF и bash их не запустит
+*.sh text eol=lf

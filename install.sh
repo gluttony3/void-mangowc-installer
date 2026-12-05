@@ -1,0 +1,690 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+#  VOID LINUX + MANGOWC + NOCTALIA INTERACTIVE INSTALLER (GLIBC)
+# ==============================================================================
+
+# Цвета для вывода
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+# Быстрое европейское зеркало Void Linux (оптимально для Украины/Европы)
+MIRROR="https://repo-de.voidlinux.org/current"
+ARCH="x86_64"
+NEKO_REPO="https://sourceforge.net/projects/neko-void/files/repo"
+
+log()  { echo -e "${CYAN}[INFO]${NC} $1"; }
+ok()   { echo -e "${GREEN}[OK]${NC} $1"; }
+warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
+err()  { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
+
+# Проверка запуска от root
+[[ $EUID -eq 0 ]] || err "Запустите скрипт от имени root!"
+
+# ==============================================================================
+# 0. ЗАЩИТА ОТ ПЛОХОГО ИНТЕРНЕТА И НАСТРОЙКА LIVE-ОКРУЖЕНИЯ
+# ==============================================================================
+log "Настраиваем быстрые DNS и защиту от обрывов сети..."
+cat > /etc/resolv.conf <<EOF
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+nameserver 9.9.9.9
+EOF
+
+# Увеличиваем таймауты libfetch (аналог DisableDownloadTimeout в pacman)
+export FTP_TIMEOUT=300
+export HTTP_TIMEOUT=300
+export XBPS_ARCH="$ARCH"
+
+# Железобетонная функция установки с докачкой и автоповтором при обрывах
+xbps_safe_install() {
+    local max_retries=15
+    local attempt=1
+    while (( attempt <= max_retries )); do
+        if "$@" ; then
+            return 0
+        else
+            warn "Сбой сети при скачивании (попытка $attempt из $max_retries). Ждем 5 сек и докачиваем..."
+            sleep 5
+            ((attempt++))
+        fi
+    done
+    err "Не удалось скачать пакеты после $max_retries попыток. Проверьте интернет."
+}
+
+# Ставим недостающие утилиты для разметки на саму Live-флешку (если их там нет)
+log "Проверяем утилиты разметки на Live-образе..."
+xbps_safe_install xbps-install -Sy -R "$MIRROR" parted gptfdisk xtools dosfstools btrfs-progs xfsprogs curl
+
+# ==============================================================================
+# 1. ОПРЕДЕЛЕНИЕ РЕЖИМА ЗАГРУЗКИ (UEFI / LEGACY BIOS)
+# ==============================================================================
+if [[ -d /sys/firmware/efi/efivars ]]; then
+    BOOT_MODE="UEFI"
+else
+    BOOT_MODE="BIOS"
+fi
+ok "Обнаружен режим загрузки: ${BOLD}$BOOT_MODE${NC}"
+
+# ==============================================================================
+# 2. ВЫБОР ЦЕЛЕВОГО ДИСКА И ФАЙЛОВОЙ СИСТЕМЫ
+# ==============================================================================
+echo -e "\n${BOLD}=== Доступные накопители ===${NC}"
+lsblk -d -p -n -o NAME,SIZE,MODEL,TRAN | grep -E "/dev/(sd|nvme|vd|mmcblk)" || true
+echo ""
+
+while true; do
+    read -rp "Введите путь к целевому диску (например, /dev/nvme0n1 или /dev/sda): " TARGET_DISK
+    if [[ -b "$TARGET_DISK" ]]; then
+        break
+    else
+        warn "Диск $TARGET_DISK не найден. Попробуйте снова."
+    fi
+done
+
+echo -e "\n${BOLD}Выберите файловую систему для корня:${NC}"
+echo "  1) ext4  - Максимальная стабильность и совместимость (рекомендуется для новичка)"
+echo "  2) btrfs - Снапшоты (откаты), прозрачное сжатие zstd, подтома @, @home, @snapshots"
+echo "  3) xfs   - Высокая скорость работы с большими файлами (нельзя уменьшить раздел)"
+while true; do
+    read -rp "Ваш выбор [1-3]: " FS_CHOICE
+    case "$FS_CHOICE" in
+        1) FS_TYPE="ext4"; break ;;
+        2) FS_TYPE="btrfs"; break ;;
+        3) FS_TYPE="xfs"; break ;;
+        *) warn "Введите 1, 2 или 3." ;;
+    esac
+done
+
+echo -e "\n${RED}${BOLD}ВНИМАНИЕ! ВСЕ ДАННЫЕ НА ДИСКЕ $TARGET_DISK БУДУТ УНИЧТОЖЕНЫ!${NC}"
+read -rp "Для подтверждения введите YES большими буквами: " CONFIRM_WIPE
+[[ "$CONFIRM_WIPE" == "YES" ]] || err "Установка отменена пользователем."
+
+# ==============================================================================
+# 3. ИНТЕРАКТИВНЫЙ СБОР ДАННЫХ СИСТЕМЫ
+# ==============================================================================
+echo -e "\n${BOLD}=== Настройка параметров системы ===${NC}"
+
+# Hostname
+read -rp "Введите имя компьютера (Hostname) [void-desktop]: " HOSTNAME
+HOSTNAME=${HOSTNAME:-void-desktop}
+
+# Локаль
+echo -e "\nВыберите основную локаль (en_US.UTF-8 будет включена дополнительно в любом случае):"
+echo "  1) ru_RU.UTF-8 (Русский)"
+echo "  2) uk_UA.UTF-8 (Українська)"
+echo "  3) en_US.UTF-8 (English)"
+read -rp "Ваш выбор [1-3, по умолчанию 1]: " LOC_CHOICE
+case "${LOC_CHOICE:-1}" in
+    1) USER_LOCALE="ru_RU.UTF-8" ;;
+    2) USER_LOCALE="uk_UA.UTF-8" ;;
+    3) USER_LOCALE="en_US.UTF-8" ;;
+    *) USER_LOCALE="ru_RU.UTF-8" ;;
+esac
+
+# Timezone
+while true; do
+    read -rp "Введите часовой пояс (например, Europe/Kyiv или Europe/Moscow) [Europe/Kyiv]: " TIMEZONE
+    TIMEZONE=${TIMEZONE:-Europe/Kyiv}
+    if [[ -f "/usr/share/zoneinfo/$TIMEZONE" ]]; then
+        break
+    else
+        warn "Часовой пояс '$TIMEZONE' не найден в /usr/share/zoneinfo/. Попробуйте снова."
+    fi
+done
+
+# Имя пользователя
+while true; do
+    read -rp "Введите имя нового пользователя (только строчные латинские буквы): " USERNAME
+    if [[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] && [[ "$USERNAME" != "root" ]]; then
+        break
+    else
+        warn "Некорректное имя пользователя."
+    fi
+done
+
+# Пароль пользователя
+while true; do
+    read -rsp "Введите пароль для пользователя $USERNAME: " USER_PASS; echo ""
+    read -rsp "Повторите пароль для пользователя $USERNAME: " USER_PASS2; echo ""
+    [[ -n "$USER_PASS" && "$USER_PASS" == "$USER_PASS2" ]] && break
+    warn "Пароли не совпадают или пустые. Повторите."
+done
+
+# Пароль root
+while true; do
+    read -rsp "Введите пароль для root: " ROOT_PASS; echo ""
+    read -rsp "Повторите пароль для root: " ROOT_PASS2; echo ""
+    [[ -n "$ROOT_PASS" && "$ROOT_PASS" == "$ROOT_PASS2" ]] && break
+    warn "Пароли не совпадают или пустые. Повторите."
+done
+
+# ==============================================================================
+# 4. АВТООПРЕДЕЛЕНИЕ ЖЕЛЕЗА И ВЫБОР ПРОПРИЕТАРНОГО СТЕКА ДРАЙВЕРОВ
+# ==============================================================================
+echo -e "\n${BOLD}=== Анализ оборудования (CPU / GPU / Ноутбук) ===${NC}"
+CPU_VENDOR=$(grep -m1 "vendor_id" /proc/cpuinfo | awk '{print $3}' || echo "Unknown")
+GPU_INFO=$(lspci -nn | grep -E "VGA|3D|Display" || true)
+IS_LAPTOP=false
+[[ -d /sys/class/power_supply/BAT0 || -d /sys/class/power_supply/BAT1 ]] && IS_LAPTOP=true
+
+echo -e "CPU: ${CYAN}$CPU_VENDOR${NC}"
+echo -e "GPU:\n${CYAN}$GPU_INFO${NC}"
+echo -e "Ноутбук (батарея): ${CYAN}$IS_LAPTOP${NC}"
+
+HW_PKGS="linux-firmware"
+IS_NVIDIA=false
+
+# Микрокод CPU
+if [[ "$CPU_VENDOR" == "GenuineIntel" ]]; then
+    HW_PKGS="$HW_PKGS intel-ucode"
+elif [[ "$CPU_VENDOR" == "AuthenticAMD" ]]; then
+    HW_PKGS="$HW_PKGS linux-firmware-amd"
+fi
+
+# Видеодрайверы (с приоритетом проприетарного стека для NVIDIA и фирмвари для AMD/Intel)
+if echo "$GPU_INFO" | grep -qi "NVIDIA"; then
+    IS_NVIDIA=true
+    echo -e "\n${YELLOW}Обнаружена видеокарта NVIDIA!${NC}"
+    echo "Выберите ветку проприетарного драйвера:"
+    echo "  1) nvidia      - Современные карты (GTX 16xx, RTX 20xx / 30xx / 40xx / 50xx) [Рекомендуется]"
+    echo "  2) nvidia580   - Карты поколений Maxwell / Pascal / Volta (GTX 750, 9xx, 10xx)"
+    echo "  3) nvidia470   - Старые карты Kepler (GTX 6xx, 7xx)"
+    read -rp "Выбор драйвера NVIDIA [1-3, по умолчанию 1]: " NV_CHOICE
+    case "${NV_CHOICE:-1}" in
+        1) HW_PKGS="$HW_PKGS nvidia nvidia-libs-32bit nvidia-dkms nvidia-vaapi-driver" ;;
+        2) HW_PKGS="$HW_PKGS nvidia580 nvidia580-libs-32bit nvidia580-dkms" ;;
+        3) HW_PKGS="$HW_PKGS nvidia470 nvidia470-libs-32bit nvidia470-dkms" ;;
+    esac
+fi
+
+if echo "$GPU_INFO" | grep -qiE "AMD|ATI|Radeon"; then
+    HW_PKGS="$HW_PKGS mesa-dri vulkan-loader mesa-vulkan-radeon mesa-vaapi linux-firmware-amd"
+fi
+
+if echo "$GPU_INFO" | grep -qi "Intel"; then
+    HW_PKGS="$HW_PKGS mesa-dri vulkan-loader mesa-vulkan-intel intel-media-driver intel-video-accel linux-firmware-intel"
+fi
+
+if [[ "$IS_LAPTOP" == true ]]; then
+    HW_PKGS="$HW_PKGS tlp tlp-rdw"
+fi
+
+echo -e "\nБудут установлены следующие пакеты оборудования и прошивок:"
+echo -e "${GREEN}$HW_PKGS${NC}"
+read -rp "Подтвердить этот набор драйверов? [Y/n]: " CONFIRM_HW
+if [[ "${CONFIRM_HW,,}" == "n" ]]; then
+    read -rp "Введите свой список пакетов драйверов через пробел: " HW_PKGS
+fi
+
+# ==============================================================================
+# 5. РАЗМЕТКА И ФОРМАТИРОВАНИЕ ДИСКА
+# ==============================================================================
+log "Очистка и разметка диска $TARGET_DISK ($BOOT_MODE)..."
+umount -R /mnt 2>/dev/null || true
+wipefs -af "$TARGET_DISK"
+sgdisk --zap-all "$TARGET_DISK"
+
+# Определение префикса разделов (p для nvme/mmcblk)
+if [[ "$TARGET_DISK" =~ (nvme|mmcblk) ]]; then
+    PART1="${TARGET_DISK}p1"
+    PART2="${TARGET_DISK}p2"
+else
+    PART1="${TARGET_DISK}1"
+    PART2="${TARGET_DISK}2"
+fi
+
+if [[ "$BOOT_MODE" == "UEFI" ]]; then
+    parted -s "$TARGET_DISK" mklabel gpt
+    parted -s "$TARGET_DISK" mkpart primary fat32 1MiB 1025MiB
+    parted -s "$TARGET_DISK" set 1 esp on
+    parted -s "$TARGET_DISK" mkpart primary 1025MiB 100%
+    partprobe "$TARGET_DISK"
+    sleep 2
+
+    log "Форматирование EFI-раздела ($PART1) в FAT32..."
+    mkfs.vfat -F32 "$PART1"
+else
+    # Используем GPT + BIOS Boot Partition (2 MiB) — самый современный способ для Legacy BIOS
+    parted -s "$TARGET_DISK" mklabel gpt
+    parted -s "$TARGET_DISK" mkpart primary 1MiB 3MiB
+    parted -s "$TARGET_DISK" set 1 bios_grub on
+    parted -s "$TARGET_DISK" mkpart primary 3MiB 100%
+    partprobe "$TARGET_DISK"
+    sleep 2
+fi
+
+log "Форматирование корневого раздела ($PART2) в $FS_TYPE..."
+case "$FS_TYPE" in
+    ext4)
+        mkfs.ext4 -F "$PART2"
+        mount "$PART2" /mnt
+        FS_TOOLS="e2fsprogs"
+        ;;
+    xfs)
+        mkfs.xfs -f "$PART2"
+        mount "$PART2" /mnt
+        FS_TOOLS="xfsprogs"
+        ;;
+    btrfs)
+        mkfs.btrfs -f "$PART2"
+        mount "$PART2" /mnt
+        btrfs subvolume create /mnt/@
+        btrfs subvolume create /mnt/@home
+        btrfs subvolume create /mnt/@snapshots
+        umount /mnt
+
+        BTRFS_OPTS="rw,noatime,compress=zstd,ssd,space_cache=v2"
+        mount -o "$BTRFS_OPTS,subvol=@" "$PART2" /mnt
+        mkdir -p /mnt/{home,.snapshots}
+        mount -o "$BTRFS_OPTS,subvol=@home" "$PART2" /mnt/home
+        mount -o "$BTRFS_OPTS,subvol=@snapshots" "$PART2" /mnt/.snapshots
+        FS_TOOLS="btrfs-progs"
+        ;;
+esac
+
+if [[ "$BOOT_MODE" == "UEFI" ]]; then
+    mkdir -p /mnt/boot/efi
+    mount "$PART1" /mnt/boot/efi
+fi
+ok "Файловые системы смонтированы в /mnt"
+
+# ==============================================================================
+# 6. УСТАНОВКА БАЗОВОЙ СИСТЕМЫ И РЕПОЗИТОРИЕВ (VOID + NONFREE + MULTILIB + NEKO)
+# ==============================================================================
+log "Копирование RSA-ключей репозитория Void..."
+mkdir -p /mnt/var/db/xbps/keys
+cp /var/db/xbps/keys/* /mnt/var/db/xbps/keys/
+
+log "Установка базовой системы Void Linux (base-system)..."
+xbps_safe_install xbps-install -Sy -r /mnt -R "$MIRROR" base-system $FS_TOOLS
+
+# Фиксируем европейское зеркало в новой системе
+mkdir -p /mnt/etc/xbps.d
+echo "repository=$MIRROR" > /mnt/etc/xbps.d/00-repository-main.conf
+
+log "Подключение репозиториев nonfree и multilib..."
+xbps_safe_install xbps-install -Sy -r /mnt -R "$MIRROR" void-repo-nonfree void-repo-multilib
+
+# Переключаем nonfree и multilib на то же быстрое зеркало
+sed -i "s|https://repo-default.voidlinux.org/current|$MIRROR|g" /mnt/usr/share/xbps.d/*repository*.conf 2>/dev/null || true
+
+log "Подключение стороннего репозитория Neko Void..."
+echo "repository=$NEKO_REPO" > /mnt/etc/xbps.d/10-repository-neko.conf
+
+# Синхронизация и импорт ключа Neko Void без интерактивного зависания.
+# Временно отключаем pipefail: когда xbps прочитает ответ и завершится,
+# команда `yes` получит SIGPIPE (код 141) и под set -e скрипт прервался бы.
+set +o pipefail
+yes | xbps_safe_install xbps-install -S -r /mnt
+set -o pipefail
+
+# ==============================================================================
+# 7. УСТАНОВКА ПОЛНОГО СТЕКА ПО (ДРАЙВЕРЫ, MANGOWC, NOCTALIA, NIX, FLATPAK, ETC)
+# ==============================================================================
+GRUB_PKG="grub"
+[[ "$BOOT_MODE" == "UEFI" ]] && GRUB_PKG="grub-x86_64-efi efibootmgr"
+
+DESKTOP_PKGS="
+$GRUB_PKG
+$HW_PKGS
+zramen
+opendoas
+fish-shell
+git
+curl
+wget
+NetworkManager
+dbus
+elogind
+seatd
+polkit
+polkit-gnome
+xorg-server-xwayland
+xdg-desktop-portal
+xdg-desktop-portal-wlr
+xdg-desktop-portal-gtk
+pipewire
+wireplumber
+alsa-pipewire
+libspa-bluetooth
+bluez
+blueman
+pavucontrol
+greetd
+tuigreet
+mangowc-nk
+scenefx-nk
+noctalia
+helium-browser-bin
+kitty
+Thunar
+thunar-volman
+tumbler
+gvfs
+gvfs-mtp
+file-roller
+p7zip
+unzip
+grim
+slurp
+satty
+wl-clipboard
+wlr-randr
+nwg-look
+qt5ct
+qt6ct
+adw-gtk3
+papirus-icon-theme
+btop
+fastfetch
+flatpak
+fuse3
+podman
+nix
+"
+
+log "Установка рабочего стола MangoWM + Noctalia и всех утилит (может занять время)..."
+xbps_safe_install xbps-install -Sy -r /mnt $DESKTOP_PKGS
+
+# ==============================================================================
+# 8. НАСТРОЙКА КОНФИГУРАЦИИ ВНУТРИ CHROOT
+# ==============================================================================
+log "Генерация /etc/fstab..."
+xgenfstab -U /mnt > /mnt/etc/fstab
+
+log "Настройка системных файлов..."
+echo "$HOSTNAME" > /mnt/etc/hostname
+ln -sf "/usr/share/zoneinfo/$TIMEZONE" /mnt/etc/localtime
+
+# Локали
+sed -i "s/^#en_US.UTF-8/en_US.UTF-8/" /mnt/etc/default/libc-locales
+sed -i "s/^#${USER_LOCALE}/${USER_LOCALE}/" /mnt/etc/default/libc-locales
+
+cat > /mnt/etc/locale.conf <<EOF
+LANG=$USER_LOCALE
+LC_COLLATE=C
+EOF
+
+# Отключение системного спикера (писка) навсегда
+mkdir -p /mnt/etc/modprobe.d
+cat > /mnt/etc/modprobe.d/nobeep.conf <<EOF
+blacklist pcspkr
+blacklist snd_pcsp
+EOF
+
+# Черный список nouveau и настройки модулей для NVIDIA
+if [[ "$IS_NVIDIA" == true ]]; then
+    cat > /mnt/etc/modprobe.d/blacklist-nouveau.conf <<EOF
+blacklist nouveau
+options nouveau modeset=0
+EOF
+    sed -i 's/GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"/GRUB_CMDLINE_LINUX_DEFAULT="\1 nvidia-drm.modeset=1 nvidia-drm.fbdev=1"/' /mnt/etc/default/grub
+fi
+
+# Настройка ZRAM (zramen) + оптимизация sysctl
+mkdir -p /mnt/etc/sv/zramen
+cat > /mnt/etc/sv/zramen/conf <<EOF
+export ZRAM_COMP_ALGORITHM=zstd
+export ZRAM_SIZE=100
+export ZRAM_PRIORITY=32767
+EOF
+
+mkdir -p /mnt/etc/sysctl.d
+cat > /mnt/etc/sysctl.d/99-zram.conf <<EOF
+vm.swappiness = 180
+vm.watermark_boost_factor = 0
+vm.watermark_scale_factor = 125
+vm.page-cluster = 0
+EOF
+
+# Настройка doas вместо sudo + симлинк sudo -> doas
+cat > /mnt/etc/doas.conf <<EOF
+permit persist :wheel
+EOF
+chmod 0400 /mnt/etc/doas.conf
+mkdir -p /mnt/usr/local/bin
+ln -sf /usr/bin/doas /mnt/usr/local/bin/sudo
+
+# Настройка Nix + Flakes (build-users-group и sandbox сохранены из дефолтного
+# конфига пакета Void, иначе nix-daemon собирал бы пакеты от root без песочницы)
+mkdir -p /mnt/etc/nix
+cat > /mnt/etc/nix/nix.conf <<EOF
+experimental-features = nix-command flakes
+auto-optimise-store = true
+build-users-group = nixbld
+build-use-sandbox = false
+EOF
+
+# Настройка greetd + tuigreet с автологином в MangoWM
+mkdir -p /mnt/etc/greetd
+cat > /mnt/etc/greetd/config.toml <<EOF
+[terminal]
+vt = 7
+
+[initial_session]
+command = "dbus-run-session mango"
+user = "$USERNAME"
+
+[default_session]
+command = "tuigreet --time --remember --cmd 'dbus-run-session mango'"
+user = "_greeter"
+EOF
+
+# Быстрые DNS для NetworkManager
+mkdir -p /mnt/etc/NetworkManager/conf.d
+cat > /mnt/etc/NetworkManager/conf.d/dns.conf <<EOF
+[main]
+dns=default
+
+[global-dns-domain-*]
+servers=1.1.1.1,8.8.8.8,9.9.9.9
+EOF
+
+# Внутренний скрипт выполнения в xchroot
+cat > /mnt/root/chroot_setup.sh <<EOF
+#!/usr/bin/env bash
+set -e
+
+# Генерация локалей
+xbps-reconfigure -f glibc-locales
+
+# Пароли и создание пользователя
+useradd -m -G wheel,audio,video,input,_seatd,storage,optical,network,nixbld -s /bin/bash "$USERNAME"
+
+# Настройка subuid/subgid для rootless Podman / Distrobox
+usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USERNAME"
+
+# Включение сервисов runit
+ln -sf /etc/sv/dbus /etc/runit/runsvdir/default/
+ln -sf /etc/sv/elogind /etc/runit/runsvdir/default/
+ln -sf /etc/sv/seatd /etc/runit/runsvdir/default/
+ln -sf /etc/sv/NetworkManager /etc/runit/runsvdir/default/
+ln -sf /etc/sv/bluetoothd /etc/runit/runsvdir/default/
+ln -sf /etc/sv/zramen /etc/runit/runsvdir/default/
+ln -sf /etc/sv/nix-daemon /etc/runit/runsvdir/default/
+ln -sf /etc/sv/greetd /etc/runit/runsvdir/default/
+$( [[ "$IS_LAPTOP" == true ]] && echo "ln -sf /etc/sv/tlp /etc/runit/runsvdir/default/" )
+
+# Установка загрузчика GRUB
+if [[ "$BOOT_MODE" == "UEFI" ]]; then
+    mount -t efivarfs none /sys/firmware/efi/efivars 2>/dev/null || true
+    grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id="Void" --recheck
+else
+    grub-install --target=i386-pc "$TARGET_DISK" --recheck
+fi
+
+# Distrobox: пакета нет в репозиториях Void — ставим официальным установщиком
+# (нужны только curl и tar), с автоповтором при обрывах связи.
+if ! command -v distrobox >/dev/null 2>&1; then
+    for _i in 1 2 3 4 5; do
+        if curl -fsSL -o /tmp/distrobox-install https://raw.githubusercontent.com/89luca89/distrobox/main/install && sh /tmp/distrobox-install --prefix /usr/local; then
+            rm -f /tmp/distrobox-install
+            break
+        fi
+        echo "distrobox: попытка \$_i из 5 не удалась, повтор через 10 секунд..."
+        sleep 10
+    done
+fi
+
+# Финальная сборка initramfs (с учетом ФС, драйверов и blacklist nobeep) и конфига GRUB
+xbps-reconfigure -fa
+EOF
+
+chmod +x /mnt/root/chroot_setup.sh
+log "Выполнение системной настройки внутри xchroot..."
+xchroot /mnt /root/chroot_setup.sh
+rm -f /mnt/root/chroot_setup.sh
+
+# Пароли задаём отдельно от генерируемого скрипта: иначе спецсимволы
+# в пароле ($, ", `, \) сломали бы его синтаксис или исказили пароль
+log "Установка паролей root и $USERNAME..."
+echo "root:$ROOT_PASS" | xchroot /mnt chpasswd
+echo "$USERNAME:$USER_PASS" | xchroot /mnt chpasswd
+
+# ==============================================================================
+# 9. ПОЛЬЗОВАТЕЛЬСКИЕ КОНФИГИ (MANGOWC, NOCTALIA, FISH, NIXGL, FLATPAK, ТЕМЫ)
+# ==============================================================================
+log "Генерация пользовательских конфигов для $USERNAME..."
+USER_HOME="/mnt/home/$USERNAME"
+
+mkdir -p "$USER_HOME/.config/"{mango,fish,nixpkgs,gtk-3.0,gtk-4.0,qt5ct,qt6ct}
+mkdir -p "$USER_HOME/.local/"{bin,share/applications}
+
+# Базовый конфиг MangoWM + автозапуск Noctalia, Polkit, буфера обмена и автонастройка мониторов
+if [[ -f /mnt/etc/mango/config.conf ]]; then
+    cp /mnt/etc/mango/config.conf "$USER_HOME/.config/mango/config.conf"
+else
+    touch "$USER_HOME/.config/mango/config.conf"
+fi
+
+cat >> "$USER_HOME/.config/mango/config.conf" <<'EOF'
+
+# === АВТОЗАПУСК ОКРУЖЕНИЯ (NOCTALIA + СЛУЖБЫ) ===
+exec-once = /usr/libexec/polkit-gnome-authentication-agent-1
+exec-once = noctalia
+exec-once = ~/.local/bin/auto-display.sh
+exec-once = ~/.local/bin/first-boot-setup.sh
+
+# === БАЗОВЫЕ ГОРЯЧИЕ КЛАВИШИ ===
+bind = SUPER, Return, spawn, kitty
+bind = SUPER, E, spawn, thunar
+bind = SUPER, B, spawn, helium-browser
+bind = SUPER, Q, killclient
+bind = SUPER, F, togglefullscreen
+bind = SUPER, Space, togglefloating
+bind = , Print, spawn, grim -g "$(slurp)" - | satty -f -
+EOF
+
+# Скрипт автоопределения максимального разрешения и герцовки мониторов через wlr-randr
+cat > "$USER_HOME/.local/bin/auto-display.sh" <<'EOF'
+#!/usr/bin/env bash
+sleep 1
+if command -v wlr-randr >/dev/null 2>&1; then
+    for out in $(wlr-randr | grep -E "^[A-Za-z0-9-]+ " | awk '{print $1}'); do
+        wlr-randr --output "$out" --preferred || true
+    done
+fi
+EOF
+chmod +x "$USER_HOME/.local/bin/auto-display.sh"
+
+# Настройка Fish (безопасный перехват интерактивного bash + пути для Nix и Flatpak)
+cat >> "$USER_HOME/.bashrc" <<'EOF'
+
+# Запуск Fish только в интерактивном терминале (не ломает greetd и /etc/profile)
+if [[ $- == *i* ]] && [[ -z "$FISH_VERSION" ]] && command -v fish >/dev/null 2>&1; then
+    exec fish
+fi
+EOF
+
+cat > "$USER_HOME/.config/fish/config.fish" <<'EOF'
+set -g fish_greeting ""
+
+# Пути для локальных скриптов, Nix и Flatpak
+fish_add_path -g ~/.local/bin
+fish_add_path -g ~/.nix-profile/bin
+fish_add_path -g /nix/var/nix/profiles/default/bin
+
+set -gx XDG_DATA_DIRS "$HOME/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:$HOME/.nix-profile/share:/usr/local/share:/usr/share"
+set -gx QT_QPA_PLATFORMTHEME qt6ct
+set -gx NIXPKGS_ALLOW_UNFREE 1
+
+# Удобные алиасы
+alias update="doas xbps-install -Su"
+alias install="doas xbps-install -S"
+alias search="xbps-query -Rs"
+EOF
+
+# Настройка Nixpkgs (разрешение проприетарного софта) и симлинк для ярлыков
+cat > "$USER_HOME/.config/nixpkgs/config.nix" <<'EOF'
+{
+  allowUnfree = true;
+}
+EOF
+ln -sf "$USER_HOME/.nix-profile/share/applications" "$USER_HOME/.local/share/applications/nix-env"
+
+# Стартовая тёмная тема GTK (тема, иконки и курсор меняются через nwg-look)
+cat > "$USER_HOME/.config/gtk-3.0/settings.ini" <<'EOF'
+[Settings]
+gtk-theme-name=adw-gtk3-dark
+gtk-icon-theme-name=Papirus-Dark
+gtk-application-prefer-dark-theme=1
+EOF
+cp "$USER_HOME/.config/gtk-3.0/settings.ini" "$USER_HOME/.config/gtk-4.0/settings.ini"
+
+# Одноразовый фоновый скрипт первого входа: настройка Flathub, Gear Lever и Nix + nixGL
+cat > "$USER_HOME/.local/bin/first-boot-setup.sh" <<EOF
+#!/usr/bin/env bash
+FLAG="\$HOME/.config/.first_boot_done"
+[[ -f "\$FLAG" ]] && exit 0
+
+kitty --title "Первичная настройка Flatpak, Gear Lever и NixGL..." bash -c '
+echo "=== [1/3] Подключение Flathub и установка Gear Lever (для AppImage) ==="
+until flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; do sleep 5; done
+until flatpak install -y flathub it.mijorus.gearlever; do sleep 5; done
+
+echo "=== [2/3] Настройка канала Nixpkgs Unstable ==="
+source /etc/profile
+until nix-channel --add https://nixos.org/channels/nixpkgs-unstable nixpkgs && nix-channel --update; do sleep 5; done
+
+echo "=== [3/3] Установка обертки nixGL для аппаратного ускорения GPU ==="
+if [[ "$IS_NVIDIA" == "true" ]]; then
+    until nix profile install --impure github:nix-community/nixGL#nixGLNvidia; do sleep 5; done
+else
+    until nix profile install --impure github:nix-community/nixGL; do sleep 5; done
+fi
+
+touch "\$HOME/.config/.first_boot_done"
+echo "Готово! Нажмите Enter для закрытия..."
+read -r
+'
+EOF
+chmod +x "$USER_HOME/.local/bin/first-boot-setup.sh"
+
+# Возвращаем права владельца пользователю на всю домашнюю папку
+xchroot /mnt chown -R "$USERNAME:$USERNAME" "/home/$USERNAME"
+
+# ==============================================================================
+# 10. ЗАВЕРШЕНИЕ УСТАНОВКИ
+# ==============================================================================
+log "Размонтирование разделов..."
+umount -R /mnt
+
+echo -e "\n${GREEN}${BOLD}================================================================${NC}"
+echo -e "${GREEN}${BOLD}  УСТАНОВКА VOID LINUX + MANGOWC + NOCTALIA УСПЕШНО ЗАВЕРШЕНА!  ${NC}"
+echo -e "${GREEN}${BOLD}================================================================${NC}"
+echo -e "После перезагрузки:"
+echo -e "  1. Вы автоматически попадете в сессию MangoWM + Noctalia."
+echo -e "  2. Откроется окно первичной фоновой донастройки Flathub, Gear Lever и nixGL."
+echo -e "  3. Горячие клавиши: ${CYAN}Super+Enter${NC} (терминал), ${CYAN}Super+B${NC} (браузер Helium), ${CYAN}Super+E${NC} (файлы), ${CYAN}Print${NC} (скриншот)."
+echo -e "  4. Для настройки тем, иконок и курсоров запустите в терминале: ${CYAN}nwg-look${NC} или ${CYAN}qt6ct${NC}.\n"
+
+read -rp "Перезагрузить компьютер прямо сейчас? [Y/n]: " REBOOT_NOW
+if [[ "${REBOOT_NOW,,}" != "n" ]]; then
+    reboot
+fi
