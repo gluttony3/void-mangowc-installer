@@ -30,6 +30,7 @@
 - Строгий режим `set -euo pipefail` — установка **не пойдёт дальше**, если что-то не скачалось
 - Функция `xbps_safe_install`: при обрыве сети — пауза и **докачка до 15 раз** с места обрыва
 - Уже скачанные пакеты кэшируются и при повторе не качаются заново
+- **Перенос кэша из неудачной установки**: `XBPS_CACHE_SRC=/home/anon/xbps-cache ./install.sh` — после форматирования диска уже скачанные пакеты копируются в `/mnt/var/cache/xbps` и переиспользуются (повторно ничего не качается)
 
 **Репозитории**
 - Официальные: `main` + `nonfree` + `multilib` + `multilib/nonfree` (32-битные библиотеки NVIDIA для Steam/Wine)
@@ -89,7 +90,7 @@
 8. **Перезапись `nix.conf`** теряла настройки пакета Void (`build-users-group`, sandbox) — добавлены обратно
 9. **Симлинк `sudo → doas`** падал бы без каталога `/usr/local/bin` — добавлен `mkdir -p`
 10. **`grub-install: error: unknown filesystem.` на Legacy BIOS + XFS** — Void собирает GRUB 2.12, а `mkfs.xfs` из xfsprogs 6.18+ по умолчанию включает incompat-фичи `parent` и `exchange` (и `metadir`), которых GRUB 2.12 ещё не умеет (поддержка добавлена только в феврале 2025). Теперь XFS форматируется как `mkfs.xfs -f -m metadir=0 -n parent=0 -i exchange=0`, после чего результат проверяется через `xfs_info` — если фичи всё же включены, установка останавливается с понятной ошибкой вместо падения на GRUB
-11. **Traceback'и Python `SemLock ... FileNotFoundError: /dev/shm` в логе** — в chroot не было `/dev/shm` (live-система Void его не смонтировала, а `xchroot` лишь делает `mount --rbind /dev`). Теперь в начале chroot-скрипта `/dev/shm` создаётся и монтируется как tmpfs. Ошибки были неблокирующие, но мусорили в лог
+11. **Защита от traceback'ов Python `SemLock ... FileNotFoundError`** — Python-скрипты xbps требуют `/dev/shm` для семафоров, а `xchroot` лишь делает `mount --rbind /dev` (на части live-образов `/dev/shm` может отсутствовать). Теперь в начале chroot-скрипта `/dev/shm` создаётся и монтируется как tmpfs, если его ещё нет
 
 Все 89 пакетов из списка установки сверены с актуальными `repodata` официальных репозиториев Void (main/nonfree/multilib/multilib-nonfree) и репозитория Neko Void.
 

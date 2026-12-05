@@ -307,6 +307,20 @@ if [[ "$BOOT_MODE" == "UEFI" ]]; then
 fi
 ok "Файловые системы смонтированы в /mnt"
 
+# Опционально: восстановление кэша xbps, чтобы не качать пакеты повторно.
+# Перед запуском установщика скопируйте пакеты из старой (неудачной) установки:
+#   cp -a /mnt/var/cache/xbps /home/anon/xbps-cache
+# и запустите установщик с переменной окружения:
+#   XBPS_CACHE_SRC=/home/anon/xbps-cache ./install.sh
+# После форматирования диска кэш скопируется в /mnt/var/cache/xbps,
+# и xbps-install переиспользует уже скачанные пакеты.
+if [[ -n "${XBPS_CACHE_SRC:-}" && -d "$XBPS_CACHE_SRC" ]]; then
+    log "Восстановление кэша xbps из $XBPS_CACHE_SRC..."
+    mkdir -p /mnt/var/cache/xbps
+    cp -a "$XBPS_CACHE_SRC"/. /mnt/var/cache/xbps/
+    ok "Кэш xbps восстановлен: $(du -sh /mnt/var/cache/xbps 2>/dev/null | cut -f1)"
+fi
+
 # ==============================================================================
 # 6. УСТАНОВКА БАЗОВОЙ СИСТЕМЫ И РЕПОЗИТОРИЕВ (VOID + NONFREE + MULTILIB + NEKO)
 # ==============================================================================
