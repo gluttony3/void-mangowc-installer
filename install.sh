@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ==============================================================================
-#  VOID LINUX + MANGOWC + NOCTALIA INTERACTIVE INSTALLER (GLIBC)
+#  VOID LINUX + NIRI + NOCTALIA INTERACTIVE INSTALLER (GLIBC)
 # ==============================================================================
 
 # Цвета для вывода
@@ -352,7 +352,7 @@ yes | xbps_safe_install xbps-install -S -r /mnt
 set -o pipefail
 
 # ==============================================================================
-# 7. УСТАНОВКА ПОЛНОГО СТЕКА ПО (ДРАЙВЕРЫ, MANGOWC, NOCTALIA, NIX, FLATPAK, ETC)
+# 7. УСТАНОВКА ПОЛНОГО СТЕКА ПО (ДРАЙВЕРЫ, NIRI, NOCTALIA, NIX, FLATPAK, ETC)
 # ==============================================================================
 GRUB_PKG="grub"
 [[ "$BOOT_MODE" == "UEFI" ]] && GRUB_PKG="grub-x86_64-efi efibootmgr"
@@ -385,8 +385,8 @@ blueman
 pavucontrol
 greetd
 tuigreet
-mangowc-nk
-scenefx-nk
+niri
+xwayland-satellite
 noctalia
 helium-browser-bin
 foot
@@ -402,7 +402,6 @@ grim
 slurp
 satty
 wl-clipboard
-wlr-randr
 nwg-look
 qt5ct
 qt6ct
@@ -416,7 +415,7 @@ podman
 nix
 "
 
-log "Установка рабочего стола MangoWM + Noctalia и всех утилит (может занять время)..."
+log "Установка рабочего стола Niri + Noctalia и всех утилит (может занять время)..."
 xbps_safe_install xbps-install -Sy -r /mnt $DESKTOP_PKGS
 
 # ==============================================================================
@@ -488,18 +487,19 @@ build-users-group = nixbld
 build-use-sandbox = false
 EOF
 
-# Настройка greetd + tuigreet с автологином в MangoWM
+# Настройка greetd + tuigreet с автологином в Niri
+# niri --session сам поднимает D-Bus сессию и импортирует окружение
 mkdir -p /mnt/etc/greetd
 cat > /mnt/etc/greetd/config.toml <<EOF
 [terminal]
 vt = 7
 
 [initial_session]
-command = "dbus-run-session mango"
+command = "niri --session"
 user = "$USERNAME"
 
 [default_session]
-command = "tuigreet --time --remember --cmd 'dbus-run-session mango'"
+command = "tuigreet --time --remember --cmd 'niri --session'"
 user = "_greeter"
 EOF
 
@@ -582,69 +582,174 @@ echo "root:$ROOT_PASS" | xchroot /mnt chpasswd
 echo "$USERNAME:$USER_PASS" | xchroot /mnt chpasswd
 
 # ==============================================================================
-# 9. ПОЛЬЗОВАТЕЛЬСКИЕ КОНФИГИ (MANGOWC, NOCTALIA, FISH, NIXGL, FLATPAK, ТЕМЫ)
+# 9. ПОЛЬЗОВАТЕЛЬСКИЕ КОНФИГИ (NIRI, NOCTALIA, FISH, NIXGL, FLATPAK, ТЕМЫ)
 # ==============================================================================
 log "Генерация пользовательских конфигов для $USERNAME..."
 USER_HOME="/mnt/home/$USERNAME"
 
-mkdir -p "$USER_HOME/.config/"{mango,fish,nixpkgs,gtk-3.0,gtk-4.0,qt5ct,qt6ct}
+mkdir -p "$USER_HOME/.config/"{niri,fish,nixpkgs,gtk-3.0,gtk-4.0,qt5ct,qt6ct}
 mkdir -p "$USER_HOME/.local/"{bin,share/applications}
 
-# Базовый конфиг MangoWM + автозапуск Noctalia, Polkit, буфера обмена и автонастройка мониторов
-if [[ -f /mnt/etc/mango/config.conf ]]; then
-    cp /mnt/etc/mango/config.conf "$USER_HOME/.config/mango/config.conf"
-else
-    touch "$USER_HOME/.config/mango/config.conf"
-    # В дефолтном конфиге пакета mangowc-nk переключение столов колесиком
-    # (Super+Wheel) уже прописано через axisbind — если конфига пакета нет,
-    # добавляем эти бинды сами, чтобы колесико работало в любом случае.
-    cat >> "$USER_HOME/.config/mango/config.conf" <<'WHEELEOF'
-axisbind=SUPER,UP,viewtoleft_have_client
-axisbind=SUPER,DOWN,viewtoright_have_client
-WHEELEOF
-fi
+# Конфиг Niri: окружение, автозапуск (Noctalia, звук, polkit, portale) и горячие клавиши.
+# Содержимое проверено настоящим валидатором `niri validate` на пакете niri из репозитория.
+cat > "$USER_HOME/.config/niri/config.kdl" <<'EOF'
+// Конфиг сгенерирован void-mangowc-installer: Niri + Noctalia
+screenshot-path "~/Pictures/Screenshots/Screenshot from %Y-%m-%d %H-%M-%S.png"
 
-cat >> "$USER_HOME/.config/mango/config.conf" <<'EOF'
+overview {
+    zoom 0.8
+}
 
-# === АВТОЗАПУСК ОКРУЖЕНИЯ (NOCTALIA + СЛУЖБЫ) ===
-exec_once=/usr/libexec/polkit-gnome-authentication-agent-1
-exec_once=noctalia
-exec_once=~/.local/bin/auto-display.sh
-exec_once=~/.local/bin/first-boot-setup.sh
+environment {
+    QT_QPA_PLATFORM "wayland"
+    GDK_BACKEND "wayland"
+    SDL_VIDEODRIVER "wayland"
+    CLUTTER_BACKEND "wayland"
+    MOZ_ENABLE_WAYLAND "1"
+    XDG_CURRENT_DESKTOP "niri"
+    XDG_SESSION_TYPE "wayland"
+    XDG_SESSION_DESKTOP "niri"
+    _JAVA_AWT_WM_NONREPARENTING "1"
+    ELECTRON_OZONE_PLATFORM_HINT "auto"
+    XDG_DATA_DIRS "@USER_HOME@/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share:/usr/share"
+}
 
-# === ГОРЯЧИЕ КЛАВИШИ ===
-bind=SUPER,T,spawn,foot
-bind=SUPER,B,spawn,heuminum-browser
-bind=SUPER,Q,killclient
-bind=SUPER,F,togglefullscreen
-bind=SUPER,space,togglefloating
-bind=NONE,Print,spawn_shell,grim -g "$(slurp)" - | satty -f -
+// Ровно 4 рабочих стола: именованные столы существуют всегда
+// и не пропадают из списка, когда на них нет окон.
+workspace "1"
+workspace "2"
+workspace "3"
+workspace "4"
 
-# Рабочие столы: всего 4 (tag_num), переключение Super+1..4, перенос окна Super+Shift+1..4.
-# Переключение столов колесиком (Super+Wheel) уже прописано в дефолтном конфиге
-# пакета mangowc-nk: axisbind=SUPER,UP/DOWN,viewtoleft/right_have_client.
-tag_num=4
-bind=SUPER,1,view,1,0
-bind=SUPER,2,view,2,0
-bind=SUPER,3,view,3,0
-bind=SUPER,4,view,4,0
-bind=SUPER+SHIFT,1,tag,1,0
-bind=SUPER+SHIFT,2,tag,2,0
-bind=SUPER+SHIFT,3,tag,3,0
-bind=SUPER+SHIFT,4,tag,4,0
+// === АВТОЗАПУСК ОКРУЖЕНИЯ ===
+spawn-at-startup "/usr/libexec/polkit-gnome-authentication-agent-1"
+spawn-at-startup "noctalia"
+spawn-at-startup "pipewire"
+spawn-at-startup "pipewire-pulse"
+spawn-at-startup "wireplumber"
+spawn-at-startup "/usr/libexec/xdg-desktop-portal"
+spawn-at-startup "/usr/libexec/xdg-desktop-portal-gtk"
+spawn-at-startup "/usr/libexec/xdg-desktop-portal-wlr"
+spawn-sh-at-startup "exec @USER_HOME@/.local/bin/first-boot-setup.sh"
+
+input {
+    touchpad {
+        tap
+        dwt
+        dwtp
+        drag false
+        drag-lock
+        natural-scroll
+        accel-speed 0.2
+        accel-profile "flat"
+        scroll-method "two-finger"
+        disabled-on-external-mouse
+    }
+    mouse {
+        accel-profile "flat"
+    }
+}
+
+layout {
+    focus-ring {
+        active-color   "#cdca75"
+        inactive-color "#14140c"
+        urgent-color   "#ffb4ab"
+    }
+    border {
+        active-color   "#cdca75"
+        inactive-color "#14140c"
+        urgent-color   "#ffb4ab"
+    }
+}
+
+window-rule {
+    match app-id="Noctalia"
+    open-floating true
+    default-column-width { fixed 1080; }
+    default-window-height { fixed 920; }
+}
+
+window-rule {
+    match app-id="pavucontrol"
+    open-floating true
+}
+
+// === ГОРЯЧИЕ КЛАВИШИ ===
+binds {
+    Mod+Shift+Slash { show-hotkey-overlay; }
+
+    // Приложения
+    Mod+T hotkey-overlay-title="Open a Terminal: foot" { spawn "foot"; }
+    Mod+B hotkey-overlay-title="Open Browser: Helium" { spawn "helium-browser"; }
+
+    // Окна
+    Mod+Q { close-window; }
+    Mod+F { fullscreen-window; }
+    Mod+Shift+F { maximize-column; }
+    Mod+V { toggle-window-floating; }
+    Mod+R { switch-preset-column-width; }
+    Mod+Shift+R { switch-preset-column-width-back; }
+    Mod+Minus { set-column-width "-10%"; }
+    Mod+Equal { set-column-width "+10%"; }
+    Mod+D { toggle-overview; }
+
+    // Навигация по окнам
+    Mod+Left        { focus-column-left; }
+    Mod+Right       { focus-column-right; }
+    Mod+Down        { focus-window-down; }
+    Mod+Up          { focus-window-up; }
+    Mod+J           { focus-column-left; }
+    Mod+L           { focus-column-right; }
+    Mod+K           { focus-window-down; }
+    Mod+I           { focus-window-up; }
+    Mod+Ctrl+Left   { move-column-left; }
+    Mod+Ctrl+Right  { move-column-right; }
+    Mod+Ctrl+Down   { move-window-down; }
+    Mod+Ctrl+Up     { move-window-up; }
+
+    // Рабочие столы: только 1..4
+    Mod+1 { focus-workspace 1; }
+    Mod+2 { focus-workspace 2; }
+    Mod+3 { focus-workspace 3; }
+    Mod+4 { focus-workspace 4; }
+    Mod+Shift+1 { move-window-to-workspace 1; }
+    Mod+Shift+2 { move-window-to-workspace 2; }
+    Mod+Shift+3 { move-window-to-workspace 3; }
+    Mod+Shift+4 { move-window-to-workspace 4; }
+
+    // Переключение столов колесиком под зажатым Super
+    Mod+WheelScrollDown      cooldown-ms=150 { focus-workspace-down; }
+    Mod+WheelScrollUp        cooldown-ms=150 { focus-workspace-up; }
+    Mod+Ctrl+WheelScrollDown cooldown-ms=150 { move-column-to-workspace-down; }
+    Mod+Ctrl+WheelScrollUp   cooldown-ms=150 { move-column-to-workspace-up; }
+
+    // Noctalia
+    Mod+Space { spawn-sh "noctalia msg panel-toggle launcher"; }
+    Mod+S     { spawn-sh "noctalia msg panel-toggle control-center"; }
+    Mod+Comma { spawn-sh "noctalia msg settings-toggle"; }
+    Mod+Tab   { spawn-sh "noctalia msg window-switcher"; }
+    Alt+Tab   { spawn-sh "noctalia msg window-switcher"; }
+
+    // Звук
+    XF86AudioRaiseVolume { spawn-sh "noctalia msg volume-up"; }
+    XF86AudioLowerVolume { spawn-sh "noctalia msg volume-down"; }
+    XF86AudioMute        { spawn-sh "noctalia msg volume-mute"; }
+
+    // Скриншот области: grim + slurp + satty
+    Print      { spawn-sh "grim -g \"$(slurp)\" - | satty -f -"; }
+    Ctrl+Print { spawn-sh "grim - | satty -f -"; }
+
+    // Выход из сессии (с подтверждением)
+    Mod+Shift+E { quit; }
+}
 EOF
+sed -i "s|@USER_HOME@|/home/$USERNAME|g" "$USER_HOME/.config/niri/config.kdl"
 
-# Скрипт автоопределения максимального разрешения и герцовки мониторов через wlr-randr
-cat > "$USER_HOME/.local/bin/auto-display.sh" <<'EOF'
-#!/usr/bin/env bash
-sleep 1
-if command -v wlr-randr >/dev/null 2>&1; then
-    for out in $(wlr-randr | grep -E "^[A-Za-z0-9-]+ " | awk '{print $1}'); do
-        wlr-randr --output "$out" --preferred || true
-    done
-fi
-EOF
-chmod +x "$USER_HOME/.local/bin/auto-display.sh"
+# Проверка конфига настоящим валидатором niri (ошибка не прерывает установку)
+xchroot /mnt niri validate -c "/home/$USERNAME/.config/niri/config.kdl" \
+    && ok "Конфиг Niri прошёл валидацию niri validate" \
+    || warn "niri validate сообщил об ошибке — проверьте ~/.config/niri/config.kdl вручную"
 
 # Настройка Fish (безопасный перехват интерактивного bash + пути для Nix и Flatpak)
 cat >> "$USER_HOME/.bashrc" <<'EOF'
@@ -729,12 +834,12 @@ log "Размонтирование разделов..."
 umount -R /mnt
 
 echo -e "\n${GREEN}${BOLD}================================================================${NC}"
-echo -e "${GREEN}${BOLD}  УСТАНОВКА VOID LINUX + MANGOWC + NOCTALIA УСПЕШНО ЗАВЕРШЕНА!  ${NC}"
+echo -e "${GREEN}${BOLD}  УСТАНОВКА VOID LINUX + NIRI + NOCTALIA УСПЕШНО ЗАВЕРШЕНА!      ${NC}"
 echo -e "${GREEN}${BOLD}================================================================${NC}"
 echo -e "После перезагрузки:"
-echo -e "  1. Вы автоматически попадете в сессию MangoWM + Noctalia."
+echo -e "  1. Вы автоматически попадете в сессию Niri + Noctalia."
 echo -e "  2. Откроется окно первичной фоновой донастройки Flathub, Gear Lever и nixGL."
-echo -e "  3. Горячие клавиши: ${CYAN}Super+T${NC} (терминал foot), ${CYAN}Super+B${NC} (браузер Helium), ${CYAN}Super+1..4${NC} (рабочие столы), ${CYAN}Super+колесико${NC} (столы колесиком), ${CYAN}Print${NC} (скриншот)."
+echo -e "  3. Горячие клавиши: ${CYAN}Super+T${NC} (терминал foot), ${CYAN}Super+B${NC} (браузер Helium), ${CYAN}Super+1..4${NC} (рабочие столы), ${CYAN}Super+колесико${NC} (столы колесиком), ${CYAN}Super+Space${NC} (лаунчер Noctalia), ${CYAN}Print${NC} (скриншот)."
 echo -e "  4. Для настройки тем, иконок и курсоров запустите в терминале: ${CYAN}nwg-look${NC} или ${CYAN}qt6ct${NC}.\n"
 
 read -rp "Перезагрузить компьютер прямо сейчас? [Y/n]: " REBOOT_NOW
