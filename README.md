@@ -13,3 +13,18 @@
 | `Super + Tab` / `Alt + Tab` | Переключатель окон Noctalia |
 | `Print` | Скриншот области (grim + slurp + satty) |
 | `Super + E` | Выход из сессии (с подтверждением) |
+
+---
+
+## 🚀 Быстрый запуск
+
+Скопируйте и вставьте в терминал на Live-образе Void Linux (glibc):
+
+```bash
+git clone https://github.com/gluttony3/void-mangowc-installer.git
+cd void-mangowc-installer
+./install.sh
+```
+
+> Если команда `git` не найдена — сначала установите его: `xbps-install -Sy git`
+> Скрипт должен запускаться от **root** (на Live-образе Void вы уже вошли как root)
