@@ -267,7 +267,20 @@ case "$FS_TYPE" in
         FS_TOOLS="e2fsprogs"
         ;;
     xfs)
-        mkfs.xfs -f "$PART2"
+        # GRUB 2.12 (Void grub-2.12_2) не знает о incompat-фичах XFS
+        # parent (1<<7), exchange (1<<6) и metadir (1<<8) — их поддержка
+        # появилась в GRUB только в феврале 2025 (после 2.12).
+        # mkfs.xfs из xfsprogs 6.18+ включает parent по умолчанию,
+        # поэтому при установке на Legacy BIOS GRUB падал с
+        # "grub-install: error: unknown filesystem."
+        # Форматируем с явно выключенными фичами (см. NixOS/nixpkgs#538695).
+        mkfs.xfs -f -m metadir=0 -n parent=0 -i exchange=0 "$PART2"
+        if xfs_info "$PART2" | grep -qE 'parent=1|exchange=1|metadir=1'; then
+            log "ОШИБКА: раздел $PART2 всё ещё содержит фичи XFS, несовместимые с GRUB 2.12:"
+            xfs_info "$PART2"
+            exit 1
+        fi
+        log "XFS-фичи parent/exchange/metadir выключены — GRUB 2.12 сможет прочитать ФС."
         mount "$PART2" /mnt
         FS_TOOLS="xfsprogs"
         ;;
@@ -490,6 +503,13 @@ EOF
 cat > /mnt/root/chroot_setup.sh <<EOF
 #!/usr/bin/env bash
 set -e
+
+# xchroot (xtools) делает mount --rbind /dev, но на live-системе Void
+# /dev/shm может отсутствовать. Без него Python-скрипты xbps
+# падают с traceback "FileNotFoundError: /dev/shm" при sem_open
+# (эти ошибки неблокирующие, но засоряют лог).
+mkdir -p /dev/shm
+mountpoint -q /dev/shm || mount -t tmpfs -o size=512M,mode=1777 tmpfs /dev/shm
 
 # Генерация локалей
 xbps-reconfigure -f glibc-locales
