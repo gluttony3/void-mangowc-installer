@@ -357,14 +357,15 @@ log "Копирование RSA-ключей репозитория Void..."
 mkdir -p /mnt/var/db/xbps/keys
 cp /var/db/xbps/keys/* /mnt/var/db/xbps/keys/
 
-# Исключаем стандартное ядро Void (linux / linux6.18), чтобы вместо него поставить ядро из Neko Void
+# Исключаем стандартное ядро Void (linux / linux6.18) и пакет sudo (используем только doas)
 mkdir -p /mnt/etc/xbps.d
-cat > /mnt/etc/xbps.d/99-ignore-stock-kernel.conf <<EOF
+cat > /mnt/etc/xbps.d/99-ignore-packages.conf <<EOF
 ignorepkg=linux
 ignorepkg=linux6.18
+ignorepkg=sudo
 EOF
 
-log "Установка базовой системы Void Linux (base-system без стандартного ядра 6.18)..."
+log "Установка базовой системы Void Linux (base-system без 6.18 и sudo)..."
 xbps_safe_install xbps-install -Sy -r /mnt -R "$MIRROR" base-system $FS_TOOLS
 
 # Фиксируем европейское зеркало в новой системе
@@ -525,19 +526,14 @@ vm.watermark_scale_factor = 125
 vm.page-cluster = 0
 EOF
 
-# Настройка doas и sudo для группы wheel
+# Настройка doas (вместо sudo; симлинк sudo -> doas для совместимости со сторонними скриптами)
 cat > /mnt/etc/doas.conf <<EOF
 permit persist :wheel
 EOF
 chown root:root /mnt/etc/doas.conf
 chmod 0400 /mnt/etc/doas.conf
-
-mkdir -p /mnt/etc/sudoers.d
-cat > /mnt/etc/sudoers.d/wheel <<EOF
-%wheel ALL=(ALL:ALL) ALL
-EOF
-chmod 0440 /mnt/etc/sudoers.d/wheel
 mkdir -p /mnt/usr/local/bin
+ln -sf /usr/bin/doas /mnt/usr/local/bin/sudo
 
 # Настройка Nix + Flakes (build-users-group и sandbox сохранены из дефолтного
 # конфига пакета Void, иначе nix-daemon собирал бы пакеты от root без песочницы)
@@ -705,6 +701,10 @@ overview {
     zoom 0.8
 }
 
+hotkey-overlay {
+    skip-at-startup
+}
+
 environment {
     QT_QPA_PLATFORM "wayland;xcb"
     QT_WAYLAND_DISABLE_WINDOWDECORATION "1"
@@ -739,7 +739,6 @@ spawn-at-startup "wireplumber"
 spawn-at-startup "/usr/libexec/xdg-desktop-portal"
 spawn-at-startup "/usr/libexec/xdg-desktop-portal-gtk"
 spawn-at-startup "/usr/libexec/xdg-desktop-portal-wlr"
-spawn-sh-at-startup "exec @USER_HOME@/.local/bin/first-boot-setup.sh"
 
 input {
     touchpad {
@@ -807,8 +806,6 @@ window-rule {
 
 // === ГОРЯЧИЕ КЛАВИШИ ===
 binds {
-    Mod+Shift+Slash { show-hotkey-overlay; }
-
     // Приложения
     Mod+T hotkey-overlay-title="Open a Terminal: foot" { spawn "foot"; }
 
@@ -949,42 +946,16 @@ gtk-application-prefer-dark-theme=1
 EOF
 cp "$USER_HOME/.config/gtk-3.0/settings.ini" "$USER_HOME/.config/gtk-4.0/settings.ini"
 
-# Одноразовый фоновый скрипт первого входа: настройка Flathub, Gear Lever, Nix + nixGL и NiriMod
-cat > "$USER_HOME/.local/bin/first-boot-setup.sh" <<EOF
-#!/usr/bin/env bash
-FLAG="\$HOME/.config/.first_boot_done"
-[[ -f "\$FLAG" ]] && exit 0
-
-foot --title "Первичная настройка Flatpak, Gear Lever, NixGL и NiriMod..." bash -c '
-export PATH="\$HOME/.local/bin:\$PATH"
-
-echo "=== [1/4] Подключение Flathub и установка Gear Lever (для AppImage) ==="
-until flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; do sleep 5; done
-until flatpak install -y flathub it.mijorus.gearlever; do sleep 5; done
-
-echo "=== [2/4] Настройка канала Nixpkgs Unstable ==="
-source /etc/profile
-until nix-channel --add https://nixos.org/channels/nixpkgs-unstable nixpkgs && nix-channel --update; do sleep 5; done
-
-echo "=== [3/4] Установка обертки nixGL для аппаратного ускорения GPU ==="
-if [[ "$IS_NVIDIA" == "true" ]]; then
-    until nix profile install --impure github:nix-community/nixGL#nixGLNvidia; do sleep 5; done
-else
-    until nix profile install --impure github:nix-community/nixGL; do sleep 5; done
-fi
-
-echo "=== [4/4] Установка GUI-конфигуратора NiriMod ==="
-until curl -sSL https://raw.githubusercontent.com/srinivasr/nirimod/main/install.sh | bash -s -- --install --skip-deps; do sleep 5; done
-
-touch "\$HOME/.config/.first_boot_done"
-echo "Готово! Нажмите Enter для закрытия..."
-read -r
-'
-EOF
-chmod +x "$USER_HOME/.local/bin/first-boot-setup.sh"
-
-# Возвращаем права владельца пользователю на всю домашнюю папку
+# Возвращаем права владельца пользователю на всю домашнюю папку перед установкой пользовательских утилит
 xchroot /mnt chown -R "$USERNAME:$USERNAME" "/home/$USERNAME"
+
+# Подключение Flathub и установка NiriMod сразу во время установки (без всплывающего терминала при входе)
+log "Подключение репозитория Flathub..."
+xchroot /mnt flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || true
+
+log "Установка GUI-конфигуратора NiriMod..."
+xchroot /mnt su - "$USERNAME" -c 'export PATH="$HOME/.local/bin:$PATH"; for _i in 1 2 3 4 5; do curl -sSL https://raw.githubusercontent.com/srinivasr/nirimod/main/install.sh | bash -s -- --install --skip-deps && break; sleep 5; done' \
+    || warn "Не удалось установить NiriMod сейчас — можно установить позже вручную."
 
 # ==============================================================================
 # 10. ЗАВЕРШЕНИЕ УСТАНОВКИ
@@ -996,10 +967,9 @@ echo -e "\n${GREEN}${BOLD}======================================================
 echo -e "${GREEN}${BOLD}  УСТАНОВКА VOID LINUX + NIRI + NOCTALIA УСПЕШНО ЗАВЕРШЕНА!      ${NC}"
 echo -e "${GREEN}${BOLD}================================================================${NC}"
 echo -e "После перезагрузки:"
-echo -e "  1. Вы автоматически попадете в сессию Niri + Noctalia."
-echo -e "  2. Откроется окно первичной фоновой донастройки Flathub, Gear Lever, nixGL и NiriMod."
-echo -e "  3. Горячие клавиши: ${CYAN}Super+T${NC} (терминал foot), ${CYAN}Super+1..4${NC} (рабочие столы), ${CYAN}Super+колесико${NC} (столы колесиком), ${CYAN}Super+D${NC} (лаунчер Noctalia), ${CYAN}Super+E${NC} (выход), ${CYAN}Print${NC} (скриншот)."
-echo -e "  4. Для настройки тем, иконок и курсоров запустите в терминале: ${CYAN}nwg-look${NC} или ${CYAN}qt6ct${NC}.\n"
+echo -e "  1. Вы автоматически попадете в сессию Niri + Noctalia (без всплывающих окон)."
+echo -e "  2. Горячие клавиши: ${CYAN}Super+T${NC} (терминал foot), ${CYAN}Super+1..4${NC} (рабочие столы), ${CYAN}Super+колесико${NC} (столы колесиком), ${CYAN}Super+D${NC} (лаунчер Noctalia), ${CYAN}Super+E${NC} (выход), ${CYAN}Print${NC} (скриншот)."
+echo -e "  3. Для настройки Niri используйте ${CYAN}nirimod${NC}, для тем/иконок/курсоров — ${CYAN}nwg-look${NC} или ${CYAN}qt6ct${NC}.\n"
 
 read -rp "Перезагрузить компьютер прямо сейчас? [Y/n]: " REBOOT_NOW
 if [[ "${REBOOT_NOW,,}" != "n" ]]; then
