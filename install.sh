@@ -222,6 +222,22 @@ if [[ "${CONFIRM_HW,,}" == "n" ]]; then
     read -rp "Введите свой список пакетов драйверов через пробел: " HW_PKGS
 fi
 
+# Выбор ядра из репозитория Neko Void (стандартное ядро 6.18 отключено)
+echo -e "\n${BOLD}=== Выбор ядра из репозитория Neko Void (без стандартного 6.18) ===${NC}"
+echo "  1) linux-cachy-void   (7.3.0) - Ядро CachyOS + headers [Рекомендуется]"
+echo "  2) linux-neko-zen     (7.2.6) - Кастомное Zen-ядро"
+echo "  3) linux-neko-rt      (7.3.0) - Real-Time ядро + headers"
+echo "  4) linux-neko-rolling (7.0)   - Rolling RT-ядро"
+read -rp "Выберите ядро [1-4, по умолчанию 1]: " KERNEL_CHOICE
+case "${KERNEL_CHOICE:-1}" in
+    1) NEKO_KERNEL_PKG="linux-cachy-void" ;;
+    2) NEKO_KERNEL_PKG="linux-neko-zen" ;;
+    3) NEKO_KERNEL_PKG="linux-neko-rt" ;;
+    4) NEKO_KERNEL_PKG="linux-neko-rolling" ;;
+    *) NEKO_KERNEL_PKG="linux-cachy-void" ;;
+esac
+ok "Выбрано ядро: ${BOLD}$NEKO_KERNEL_PKG${NC}"
+
 # ==============================================================================
 # 5. РАЗМЕТКА И ФОРМАТИРОВАНИЕ ДИСКА
 # ==============================================================================
@@ -341,11 +357,17 @@ log "Копирование RSA-ключей репозитория Void..."
 mkdir -p /mnt/var/db/xbps/keys
 cp /var/db/xbps/keys/* /mnt/var/db/xbps/keys/
 
-log "Установка базовой системы Void Linux (base-system)..."
+# Исключаем стандартное ядро Void (linux / linux6.18), чтобы вместо него поставить ядро из Neko Void
+mkdir -p /mnt/etc/xbps.d
+cat > /mnt/etc/xbps.d/99-ignore-stock-kernel.conf <<EOF
+ignorepkg=linux
+ignorepkg=linux6.18
+EOF
+
+log "Установка базовой системы Void Linux (base-system без стандартного ядра 6.18)..."
 xbps_safe_install xbps-install -Sy -r /mnt -R "$MIRROR" base-system $FS_TOOLS
 
 # Фиксируем европейское зеркало в новой системе
-mkdir -p /mnt/etc/xbps.d
 echo "repository=$MIRROR" > /mnt/etc/xbps.d/00-repository-main.conf
 
 log "Подключение репозиториев nonfree и multilib..."
@@ -373,12 +395,22 @@ GRUB_PKG="grub"
 DESKTOP_PKGS="
 $GRUB_PKG
 $HW_PKGS
+linux-base
+$NEKO_KERNEL_PKG
 zramen
 opendoas
 fish-shell
 git
 curl
 wget
+python3
+gtk4
+libadwaita
+python3-gobject
+python3-cairo
+libxkbcommon
+xkeyboard-config
+uv
 NetworkManager
 dbus
 elogind
@@ -493,13 +525,19 @@ vm.watermark_scale_factor = 125
 vm.page-cluster = 0
 EOF
 
-# Настройка doas вместо sudo + симлинк sudo -> doas
+# Настройка doas и sudo для группы wheel
 cat > /mnt/etc/doas.conf <<EOF
 permit persist :wheel
 EOF
+chown root:root /mnt/etc/doas.conf
 chmod 0400 /mnt/etc/doas.conf
+
+mkdir -p /mnt/etc/sudoers.d
+cat > /mnt/etc/sudoers.d/wheel <<EOF
+%wheel ALL=(ALL:ALL) ALL
+EOF
+chmod 0440 /mnt/etc/sudoers.d/wheel
 mkdir -p /mnt/usr/local/bin
-ln -sf /usr/bin/doas /mnt/usr/local/bin/sudo
 
 # Настройка Nix + Flakes (build-users-group и sandbox сохранены из дефолтного
 # конфига пакета Void, иначе nix-daemon собирал бы пакеты от root без песочницы)
@@ -553,11 +591,15 @@ command = "tuigreet --time --remember --user-menu --asterisks --cmd '/usr/local/
 user = "_greeter"
 EOF
 
-# Быстрые DNS для NetworkManager
+# Быстрые DNS и автоподнятие проводной сети для NetworkManager
 mkdir -p /mnt/etc/NetworkManager/conf.d
 cat > /mnt/etc/NetworkManager/conf.d/dns.conf <<EOF
 [main]
 dns=default
+rc-manager=file
+no-auto-default=
+
+[global-dns]
 
 [global-dns-domain-*]
 servers=1.1.1.1,8.8.8.8,9.9.9.9
@@ -590,6 +632,7 @@ usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USERNAME"
 ln -sf /etc/sv/dbus /etc/runit/runsvdir/default/
 ln -sf /etc/sv/seatd /etc/runit/runsvdir/default/
 ln -sf /etc/sv/NetworkManager /etc/runit/runsvdir/default/
+rm -f /etc/runit/runsvdir/default/dhcpcd /etc/runit/runsvdir/default/wpa_supplicant
 ln -sf /etc/sv/bluetoothd /etc/runit/runsvdir/default/
 ln -sf /etc/sv/zramen /etc/runit/runsvdir/default/
 ln -sf /etc/sv/nix-daemon /etc/runit/runsvdir/default/
@@ -626,11 +669,22 @@ log "Выполнение системной настройки внутри xch
 xchroot /mnt /root/chroot_setup.sh
 rm -f /mnt/root/chroot_setup.sh
 
-# Пароли задаём отдельно от генерируемого скрипта: иначе спецсимволы
-# в пароле ($, ", `, \) сломали бы его синтаксис или исказили пароль
+# xchroot оставляет /mnt/etc/resolv.conf пустым после размонтирования bind-mount — задаём стартовый DNS
+cat > /mnt/etc/resolv.conf <<EOF
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+nameserver 9.9.9.9
+EOF
+
+# Пароли задаём с -c SHA512: на Void Linux в /etc/pam.d/chpasswd прописан pam_permit.so,
+# из-за чего обычный chpasswd без -c SHA512 не записывал пароль в /etc/shadow!
 log "Установка паролей root и $USERNAME..."
-echo "root:$ROOT_PASS" | xchroot /mnt chpasswd
-echo "$USERNAME:$USER_PASS" | xchroot /mnt chpasswd
+printf '%s:%s\n' "root" "$ROOT_PASS" | xchroot /mnt chpasswd -c SHA512
+printf '%s:%s\n' "$USERNAME" "$USER_PASS" | xchroot /mnt chpasswd -c SHA512
+
+if ! grep -qE "^${USERNAME}:\\\$6\\\$" /mnt/etc/shadow; then
+    err "Не удалось записать SHA-512 пароль для $USERNAME в /mnt/etc/shadow!"
+fi
 
 # ==============================================================================
 # 9. ПОЛЬЗОВАТЕЛЬСКИЕ КОНФИГИ (NIRI, NOCTALIA, FISH, NIXGL, FLATPAK, ТЕМЫ)
@@ -638,7 +692,7 @@ echo "$USERNAME:$USER_PASS" | xchroot /mnt chpasswd
 log "Генерация пользовательских конфигов для $USERNAME..."
 USER_HOME="/mnt/home/$USERNAME"
 
-mkdir -p "$USER_HOME/.config/"{niri,fish,nixpkgs,gtk-3.0,gtk-4.0,qt5ct,qt6ct}
+mkdir -p "$USER_HOME/.config/"{niri,fish,nixpkgs,gtk-3.0,gtk-4.0,qt5ct,qt6ct,environment.d}
 mkdir -p "$USER_HOME/.local/"{bin,share/applications}
 
 # Конфиг Niri: окружение, автозапуск (Noctalia, звук, polkit, portale) и горячие клавиши.
@@ -652,16 +706,20 @@ overview {
 }
 
 environment {
-    QT_QPA_PLATFORM "wayland"
-    GDK_BACKEND "wayland"
-    SDL_VIDEODRIVER "wayland"
+    QT_QPA_PLATFORM "wayland;xcb"
+    QT_WAYLAND_DISABLE_WINDOWDECORATION "1"
+    GDK_BACKEND "wayland,x11,*"
+    SDL_VIDEODRIVER "wayland,x11"
     CLUTTER_BACKEND "wayland"
     MOZ_ENABLE_WAYLAND "1"
+    ELECTRON_OZONE_PLATFORM_HINT "wayland"
+    OZONE_PLATFORM "wayland"
+    ECORE_EVAS_ENGINE "wayland_egl"
+    ELM_ENGINE "wayland_egl"
     XDG_CURRENT_DESKTOP "niri"
     XDG_SESSION_TYPE "wayland"
     XDG_SESSION_DESKTOP "niri"
     _JAVA_AWT_WM_NONREPARENTING "1"
-    ELECTRON_OZONE_PLATFORM_HINT "auto"
     XDG_DATA_DIRS "@USER_HOME@/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share:/usr/share"
 }
 
@@ -814,8 +872,32 @@ xchroot /mnt niri validate -c "/home/$USERNAME/.config/niri/config.kdl" \
     && ok "Конфиг Niri прошёл валидацию niri validate" \
     || warn "niri validate сообщил об ошибке — проверьте ~/.config/niri/config.kdl вручную"
 
-# Настройка Fish (безопасный перехват интерактивного bash + пути для Nix и Flatpak)
+# Принудительный Wayland для Chromium, Electron, Chrome, VS Code и environment.d
+cat > "$USER_HOME/.config/environment.d/wayland.conf" <<'EOF'
+QT_QPA_PLATFORM=wayland;xcb
+QT_WAYLAND_DISABLE_WINDOWDECORATION=1
+GDK_BACKEND=wayland,x11,*
+SDL_VIDEODRIVER=wayland,x11
+CLUTTER_BACKEND=wayland
+MOZ_ENABLE_WAYLAND=1
+ELECTRON_OZONE_PLATFORM_HINT=wayland
+OZONE_PLATFORM=wayland
+ECORE_EVAS_ENGINE=wayland_egl
+ELM_ENGINE=wayland_egl
+_JAVA_AWT_WM_NONREPARENTING=1
+EOF
+
+for _flags in electron-flags.conf chromium-flags.conf chrome-flags.conf code-flags.conf; do
+    cat > "$USER_HOME/.config/$_flags" <<'EOF'
+--enable-features=UseOzonePlatform,WaylandWindowDecorations
+--ozone-platform=wayland
+EOF
+done
+
+# Настройка Fish (безопасный перехват интерактивного bash + пути для Nix, Flatpak и NiriMod)
 cat >> "$USER_HOME/.bashrc" <<'EOF'
+
+export PATH="$HOME/.local/bin:$PATH"
 
 # Запуск Fish только в интерактивном терминале (не ломает greetd и /etc/profile)
 if [[ $- == *i* ]] && [[ -z "$FISH_VERSION" ]] && command -v fish >/dev/null 2>&1; then
@@ -833,6 +915,15 @@ fish_add_path -g /nix/var/nix/profiles/default/bin
 
 set -gx XDG_DATA_DIRS "$HOME/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:$HOME/.nix-profile/share:/usr/local/share:/usr/share"
 set -gx QT_QPA_PLATFORMTHEME qt6ct
+set -gx QT_QPA_PLATFORM "wayland;xcb"
+set -gx QT_WAYLAND_DISABLE_WINDOWDECORATION 1
+set -gx GDK_BACKEND "wayland,x11,*"
+set -gx SDL_VIDEODRIVER "wayland,x11"
+set -gx CLUTTER_BACKEND wayland
+set -gx MOZ_ENABLE_WAYLAND 1
+set -gx ELECTRON_OZONE_PLATFORM_HINT wayland
+set -gx OZONE_PLATFORM wayland
+set -gx _JAVA_AWT_WM_NONREPARENTING 1
 set -gx NIXPKGS_ALLOW_UNFREE 1
 
 # Удобные алиасы
@@ -858,27 +949,32 @@ gtk-application-prefer-dark-theme=1
 EOF
 cp "$USER_HOME/.config/gtk-3.0/settings.ini" "$USER_HOME/.config/gtk-4.0/settings.ini"
 
-# Одноразовый фоновый скрипт первого входа: настройка Flathub, Gear Lever и Nix + nixGL
+# Одноразовый фоновый скрипт первого входа: настройка Flathub, Gear Lever, Nix + nixGL и NiriMod
 cat > "$USER_HOME/.local/bin/first-boot-setup.sh" <<EOF
 #!/usr/bin/env bash
 FLAG="\$HOME/.config/.first_boot_done"
 [[ -f "\$FLAG" ]] && exit 0
 
-foot --title "Первичная настройка Flatpak, Gear Lever и NixGL..." bash -c '
-echo "=== [1/3] Подключение Flathub и установка Gear Lever (для AppImage) ==="
+foot --title "Первичная настройка Flatpak, Gear Lever, NixGL и NiriMod..." bash -c '
+export PATH="\$HOME/.local/bin:\$PATH"
+
+echo "=== [1/4] Подключение Flathub и установка Gear Lever (для AppImage) ==="
 until flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; do sleep 5; done
 until flatpak install -y flathub it.mijorus.gearlever; do sleep 5; done
 
-echo "=== [2/3] Настройка канала Nixpkgs Unstable ==="
+echo "=== [2/4] Настройка канала Nixpkgs Unstable ==="
 source /etc/profile
 until nix-channel --add https://nixos.org/channels/nixpkgs-unstable nixpkgs && nix-channel --update; do sleep 5; done
 
-echo "=== [3/3] Установка обертки nixGL для аппаратного ускорения GPU ==="
+echo "=== [3/4] Установка обертки nixGL для аппаратного ускорения GPU ==="
 if [[ "$IS_NVIDIA" == "true" ]]; then
     until nix profile install --impure github:nix-community/nixGL#nixGLNvidia; do sleep 5; done
 else
     until nix profile install --impure github:nix-community/nixGL; do sleep 5; done
 fi
+
+echo "=== [4/4] Установка GUI-конфигуратора NiriMod ==="
+until curl -sSL https://raw.githubusercontent.com/srinivasr/nirimod/main/install.sh | bash -s -- --install --skip-deps; do sleep 5; done
 
 touch "\$HOME/.config/.first_boot_done"
 echo "Готово! Нажмите Enter для закрытия..."
@@ -901,7 +997,7 @@ echo -e "${GREEN}${BOLD}  УСТАНОВКА VOID LINUX + NIRI + NOCTALIA УСП
 echo -e "${GREEN}${BOLD}================================================================${NC}"
 echo -e "После перезагрузки:"
 echo -e "  1. Вы автоматически попадете в сессию Niri + Noctalia."
-echo -e "  2. Откроется окно первичной фоновой донастройки Flathub, Gear Lever и nixGL."
+echo -e "  2. Откроется окно первичной фоновой донастройки Flathub, Gear Lever, nixGL и NiriMod."
 echo -e "  3. Горячие клавиши: ${CYAN}Super+T${NC} (терминал foot), ${CYAN}Super+1..4${NC} (рабочие столы), ${CYAN}Super+колесико${NC} (столы колесиком), ${CYAN}Super+D${NC} (лаунчер Noctalia), ${CYAN}Super+E${NC} (выход), ${CYAN}Print${NC} (скриншот)."
 echo -e "  4. Для настройки тем, иконок и курсоров запустите в терминале: ${CYAN}nwg-look${NC} или ${CYAN}qt6ct${NC}.\n"
 
