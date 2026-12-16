@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# =============================================================================
+#  atomic-update — обновление атомарной системы Void (SquashFS + OverlayFS)
+# =============================================================================
+# Запуск от root:  doas atomic-update
+#
+# По рецепту /data/atomic-builder/recipe.env пересобирает свежий корень в
+# /data/atomic-builder/work_rootfs, упаковывает его в /system/rootfs-new.squashfs
+# и делает A/B-переключение:
+#     rootfs-current.squashfs -> rootfs-prev.squashfs    (откат, запись в GRUB)
+#     rootfs-new.squashfs     -> rootfs-current.squashfs
+# То же — для vmlinuz-current и initramfs-current.img.
+#
+# ГАРАНТИИ:
+#   * рабочий образ /system/rootfs-current.squashfs никогда не удаляется —
+#     только переименовывается в *-prev (шаг A/B); при сбое ничего не трогается;
+#   * trap ERR/INT/TERM при ЛЮБОМ сбое (обрыв сети, Ctrl-C, ошибка команды)
+#     размонтирует dev, proc, sys, dev/shm и var/cache/xbps внутри сборочной
+#     директории — bind на кэш и rbind на /dev не остаются висеть;
+#   * сборка идёт на диске (/data), а не в RAM.
+# =============================================================================
+
+# Защита от обрывов сети (libfetch/xbps) и фиксированная архитектура
+export FTP_TIMEOUT=300
+export HTTP_TIMEOUT=300
+export XBPS_ARCH="x86_64"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+log()  { echo -e "${CYAN}[INFO]${NC} $1"; }
+ok()   { echo -e "${GREEN}[OK]${NC} $1"; }
+warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
+
+AB="/data/atomic-builder"
+WORK_ROOT="$AB/work_rootfs"
+XBPX="$AB/bin/xbps-install.static"
+XBPX_REMOVE="$AB/bin/xbps-remove.static"
+
+# Размонтирует ВСЁ смонтированное внутри work_rootfs: dev (с rbind-вложенными
+# dev/pts, dev/mqueue, dev/shm), proc, sys, dev/shm и var/cache/xbps —
+# от глубоких точек монтирования к корневым. Файлы образов в /system при
+# этом не затрагиваются.
+unmount_build_mounts() {
+    local t
+    while IFS= read -r t; do
+        umount "$t" 2>/dev/null || umount -l "$t" 2>/dev/null || true
+    done < <(findmnt -rn -o TARGET | awk -v b="$WORK_ROOT" 'index($0, b "/") == 1' | sort -r)
+}
+
+# Любая ошибка: снять trap, размонтировать, сообщить, выйти.
+err() {
+    trap - ERR INT TERM
+    echo -e "${RED}[ERROR]${NC} $1"
+    unmount_build_mounts
+    echo -e "${RED}[ERROR]${NC} Рабочий образ ${BOLD}/system/rootfs-current.squashfs${NC} не изменён."
+    exit 1
+}
+
+# Ctrl-C / SIGTERM / сбой команды: то же самое + сохраняем work_rootfs
+# для повторной попытки (пакеты в кэше не потеряны).
+on_fatal() {
+    trap - ERR INT TERM
+    echo -e "\n${RED}[ERROR]${NC} Обновление прервано — сборочные монтирования размонтированы."
+    unmount_build_mounts
+    echo -e "${RED}[ERROR]${NC} Файлы ${BOLD}/system/rootfs-*.squashfs${NC} не удалялись (только A/B-переименование)."
+    echo -e "${RED}[ERROR]${NC} Сборочная директория сохранена для повторной попытки: $WORK_ROOT"
+    exit 1
+}
+trap on_fatal ERR INT TERM
+
+# --- Проверки окружения ------------------------------------------------------
+[[ $EUID -eq 0 ]] || err "Запустите от имени root: doas atomic-update"
+findmnt -rn /system >/dev/null 2>&1 || err "Точка монтирования /system не найдена — система не установлена?"
+[[ -f "$AB/recipe.env" ]] || err "Не найден рецепт сборки: $AB/recipe.env"
+[[ -x "$XBPX" ]] || err "Не найден статический xbps: $XBPX"
+command -v mksquashfs >/dev/null 2>&1 || err "Не найден mksquashfs — в образе нет squashfs-tools"
+
+# --- Рецепт сборки -----------------------------------------------------------
+log "Загрузка рецепта $AB/recipe.env..."
+# shellcheck disable=SC1091
+source "$AB/recipe.env"
+
+[[ -n "${MIRROR:-}" ]]           || err "recipe.env: не задан MIRROR"
+[[ -n "${DESKTOP_PKGS:-}" ]]     || err "recipe.env: не задан DESKTOP_PKGS"
+[[ -n "${USERNAME:-}" ]]         || err "recipe.env: не задан USERNAME"
+[[ -n "${ROOT_SHADOW_HASH:-}" ]] || err "recipe.env: не задан ROOT_SHADOW_HASH"
+[[ -n "${USER_SHADOW_HASH:-}" ]] || err "recipe.env: не задан USER_SHADOW_HASH"
+HW_PKGS="${HW_PKGS:-}"
+
+# FS_TOOLS в старых recipe.env могло отсутствовать — восстанавливаем из DATA_FS
+# (системный раздел всегда ext4 -> e2fsprogs обязателен, как в install.sh).
+if [[ -z "${FS_TOOLS:-}" ]]; then
+    FS_TOOLS="e2fsprogs"
+    case "${DATA_FS:-ext4}" in
+        xfs)   FS_TOOLS="$FS_TOOLS xfsprogs" ;;
+        btrfs) FS_TOOLS="$FS_TOOLS btrfs-progs" ;;
+    esac
+    warn "recipe.env без FS_TOOLS — использовано значение по умолчанию: $FS_TOOLS"
+fi
+
+# Ноутбук (tlp) — по списку HW_PKGS из рецепта
+ENABLE_TLP=0
+case " $HW_PKGS " in
+    *" tlp "*) ENABLE_TLP=1 ;;
+esac
+
+# --- 1. Защита от обрывов сети ----------------------------------------------
+# Кэш пакетов живёт в /data/atomic-builder/xbps-cache и монтируется в
+# work_rootfs/var/cache/xbps — скачанное не теряется при обрывах и между
+# запусками обновления (переиспользуется).
+xbps_safe_install() {
+    local max_retries=15
+    local attempt=1
+    while (( attempt <= max_retries )); do
+        if "$@"; then
+            return 0
+        fi
+        warn "Сбой при скачивании (попытка $attempt из $max_retries). Ждем 5 сек и докачиваем..."
+        sleep 5
+        ((attempt++))
+    done
+    err "Не удалось скачать пакеты после $max_retries попыток. Проверьте интернет."
+}
+
+# Синхронизация репозиториев с неинтерактивным импортом ключа Neko Void:
+# xbps спрашивает "import key?" — отвечаем yes; pipefail временно выключаем,
+# иначе SIGPIPE от завершившегося yes (код 141) оборвал бы pipeline.
+xbps_sync_safe() {
+    local max_retries=15
+    local attempt=1
+    while (( attempt <= max_retries )); do
+        set +o pipefail
+        if yes | "$XBPX" -S -r "$WORK_ROOT"; then
+            set -o pipefail
+            return 0
+        fi
+        set -o pipefail
+        warn "Сбой синхронизации репозиториев (попытка $attempt из $max_retries). Ждем 5 сек..."
+        sleep 5
+        ((attempt++))
+    done
+    return 1
+}
+
+# --- 2. Подготовка сборочной директории --------------------------------------
+log "Подготовка сборочной директории $WORK_ROOT..."
+unmount_build_mounts            # на случай прерванного прошлого запуска
+rm -rf "$WORK_ROOT"
+mkdir -p "$WORK_ROOT/var/db/xbps/keys" \
+         "$WORK_ROOT/etc/xbps.d" \
+         "$WORK_ROOT/var/cache/xbps" \
+         "$WORK_ROOT/root"
+
+log "Копирование ключей и конфигов репозиториев из $AB..."
+cp -a "$AB/xbps-keys/." "$WORK_ROOT/var/db/xbps/keys/"
+cp -a "$AB/xbps-repos/." "$WORK_ROOT/etc/xbps.d/"
+[[ -f "$WORK_ROOT/etc/xbps.d/00-repository-main.conf" ]] || \
+    warn "Нет 00-repository-main.conf — основной репозиторий задаётся ключом -R"
+
+mkdir -p "$AB/xbps-cache"
+log "Bind-монтирование кэша пакетов: $AB/xbps-cache -> work_rootfs/var/cache/xbps"
+mount --bind "$AB/xbps-cache" "$WORK_ROOT/var/cache/xbps"
+
+# --- 3. Свежая установка пакетов статическим xbps ----------------------------
+log "Синхронизация репозиториев (неинтерактивный импорт ключа Neko Void)..."
+xbps_sync_safe || err "Не удалось синхронизировать репозитории после 15 попыток."
+
+log "Установка свежей базовой системы (base-system + $FS_TOOLS)..."
+xbps_safe_install "$XBPX" -Sy -r "$WORK_ROOT" -R "$MIRROR" base-system $FS_TOOLS
+
+log "Подключение репозиториев nonfree и multilib..."
+xbps_safe_install "$XBPX" -Sy -r "$WORK_ROOT" -R "$MIRROR" void-repo-nonfree void-repo-multilib
+sed -i "s|https://repo-default.voidlinux.org/current|$MIRROR|g" \
+    "$WORK_ROOT"/usr/share/xbps.d/*repository*.conf 2>/dev/null || true
+
+log "Установка полного стека ПО (драйверы, ядро, Niri, Noctalia, Nix, Flatpak)..."
+xbps_safe_install "$XBPX" -Sy -r "$WORK_ROOT" -R "$MIRROR" $DESKTOP_PKGS
+
+# --- 4. Наложение сохранённых системных конфигов ----------------------------
+log "Наложение сохранённых конфигов: $AB/etc и $AB/usr-local-bin..."
+cp -a "$AB/etc/." "$WORK_ROOT/etc/"
+mkdir -p "$WORK_ROOT/usr/local/bin"
+cp -a "$AB/usr-local-bin/." "$WORK_ROOT/usr/local/bin/"
+
+# Точки монтирования из /etc/fstab и для chroot обязаны существовать в образе:
+# data/system — цели mount -a; home/nix/flatpak/containers/bluetooth/NM —
+# цели bind-монтирований; proc — обязателен dracut (иначе «Failed to find a
+# root filesystem»); sys/dev/run/tmp/mnt — для init/runit.
+mkdir -p "$WORK_ROOT"/{proc,sys,dev,run,tmp,mnt,boot,data,system,home,nix} \
+         "$WORK_ROOT"/var/lib/{flatpak,containers,bluetooth} \
+         "$WORK_ROOT"/etc/NetworkManager/system-connections
+chmod 1777 "$WORK_ROOT/tmp"
+
+# --- 5. Настройка в chroot ---------------------------------------------------
+log "Монтирование виртуальных ФС для chroot (dev, proc, sys, dev/shm)..."
+mount --rbind /dev  "$WORK_ROOT/dev"
+mount -t proc   proc   "$WORK_ROOT/proc"
+mount -t sysfs  sysfs  "$WORK_ROOT/sys"
+mount -t tmpfs -o size=512M,mode=1777 tmpfs "$WORK_ROOT/dev/shm"
+
+cat > "$WORK_ROOT/root/atomic-chroot.sh" <<'CHROOT_EOF'
+#!/usr/bin/env bash
+set -eu
+
+# Локали по сохранённому /etc/default/libc-locales (накладывали из /data/atomic-builder/etc)
+xbps-reconfigure -f glibc-locales
+
+# Пользователь: в сохранённом /etc/passwd он уже есть (конфиги наложены),
+# поэтому просто гарантируем группы, shell и subuid/subgid; иначе — создаём.
+if grep -q "^${USERNAME}:" /etc/passwd; then
+    usermod -aG wheel,audio,video,input,_seatd,storage,optical,network,nixbld "$USERNAME"
+else
+    useradd -m -G wheel,audio,video,input,_seatd,storage,optical,network,nixbld -s /bin/bash "$USERNAME"
+fi
+usermod -s /bin/bash "$USERNAME" 2>/dev/null || true
+grep -q "^${USERNAME}:" /etc/subuid 2>/dev/null || usermod --add-subuids 100000-165535 "$USERNAME"
+grep -q "^${USERNAME}:" /etc/subgid 2>/dev/null || usermod --add-subgids 100000-165535 "$USERNAME"
+mkdir -p "/home/$USERNAME"
+chown "$USERNAME:$USERNAME" "/home/$USERNAME"
+
+# Восстановление паролей из recipe.env: хеши уже в SHA-512, режим -e (encrypted)
+printf 'root:%s\n%s:%s\n' "$ROOT_SHADOW_HASH" "$USERNAME" "$USER_SHADOW_HASH" | chpasswd -e
+grep -q "^${USERNAME}:\\\$" /etc/shadow || {
+    echo "atomic-update: не удалось восстановить пароль пользователя $USERNAME" >&2
+    exit 1
+}
+
+# Службы runit. elogind НЕ включаем — на Void он активируется через D-Bus,
+# иначе runsv перезапускает его каждую секунду со спамом в лог.
+ln -sf /etc/sv/dbus /etc/runit/runsvdir/default/
+ln -sf /etc/sv/seatd /etc/runit/runsvdir/default/
+ln -sf /etc/sv/NetworkManager /etc/runit/runsvdir/default/
+rm -f /etc/runit/runsvdir/default/dhcpcd /etc/runit/runsvdir/default/wpa_supplicant
+ln -sf /etc/sv/bluetoothd /etc/runit/runsvdir/default/
+ln -sf /etc/sv/zramen /etc/runit/runsvdir/default/
+ln -sf /etc/sv/nix-daemon /etc/runit/runsvdir/default/
+ln -sf /etc/sv/greetd /etc/runit/runsvdir/default/
+if [ "${ENABLE_TLP:-0}" = "1" ]; then
+    ln -sf /etc/sv/tlp /etc/runit/runsvdir/default/
+fi
+
+# Distrobox: свежая установка официальным установщиком (нужны curl и tar),
+# с автоповторами при обрывах связи.
+if ! command -v distrobox >/dev/null 2>&1; then
+    for _i in 1 2 3 4 5; do
+        if curl -fsSL -o /tmp/distrobox-install https://raw.githubusercontent.com/89luca89/distrobox/main/install && sh /tmp/distrobox-install --prefix /usr/local; then
+            rm -f /tmp/distrobox-install
+            break
+        fi
+        echo "distrobox: попытка $_i из 5 не удалась, повтор через 10 секунд..."
+        sleep 10
+    done
+fi
+
+# Финальная сборка: DKMS-модули ядра + initramfs с /etc/dracut.conf.d/10-atomic.conf
+# (файл dmsquash-live/overlayfs уже наложен из /data/atomic-builder/etc)
+xbps-reconfigure -fa
+CHROOT_EOF
+chmod +x "$WORK_ROOT/root/atomic-chroot.sh"
+
+log "Настройка в chroot: локали, пользователь, пароли, службы, distrobox, initramfs..."
+USERNAME="$USERNAME" \
+ROOT_SHADOW_HASH="$ROOT_SHADOW_HASH" \
+USER_SHADOW_HASH="$USER_SHADOW_HASH" \
+ENABLE_TLP="$ENABLE_TLP" \
+    chroot "$WORK_ROOT" /bin/bash /root/atomic-chroot.sh
+rm -f "$WORK_ROOT/root/atomic-chroot.sh"
+
+# --- 6. Очистка устаревших архивов в кэше ------------------------------------
+# ВАЖНО: выполняется именно здесь, а не после размонтирования кэша —
+# xbps-remove -O сверяет кэш с пакетной базой (/var/db/xbps) и индексами
+# репозиториев, которые вырезаются на следующем шаге. Кэш ещё смонтирован,
+# поэтому чистится напрямую /data/atomic-builder/xbps-cache.
+if [[ -x "$XBPX_REMOVE" ]]; then
+    log "Очистка устаревших архивов в $AB/xbps-cache (xbps-remove -O)..."
+    "$XBPX_REMOVE" -O -r "$WORK_ROOT" || warn "Очистка кэша не удалась (не критично)."
+else
+    warn "Нет $XBPX_REMOVE — очистка кэша пакетов пропущена."
+fi
+
+# --- 7. Размонтирование виртуальных ФС и кэша -------------------------------
+log "Размонтирование dev, proc, sys, dev/shm и кэша пакетов..."
+unmount_build_mounts
+
+# Контроль: под work_rootfs не должно остаться НИ ОДНОЙ точки монтирования
+LEFTOVER=$(findmnt -rn -o TARGET | awk -v b="$WORK_ROOT" 'index($0, b "/") == 1' || true)
+[[ -z "$LEFTOVER" ]] || err "Остались смонтирования в $WORK_ROOT — продолжать нельзя:\n$LEFTOVER"
+
+# --- 8. Очистка образа от пакетного менеджера и точек монтирования -----------
+log "Вырезание пакетного менеджера из сборочного корня..."
+rm -f "$WORK_ROOT"/usr/bin/xbps-* "$WORK_ROOT"/usr/sbin/xbps-*
+rm -rf "$WORK_ROOT/var/db/xbps"
+rm -rf "$WORK_ROOT/etc/xbps.d"
+find "$WORK_ROOT/var/cache/xbps" -mindepth 1 -delete 2>/dev/null || true
+
+log "Очистка точек монтирования в образе (содержимое живёт на /data)..."
+for _mp in home nix var/lib/flatpak var/lib/containers; do
+    find "$WORK_ROOT/$_mp" -mindepth 1 -delete 2>/dev/null || true
+done
+find "$WORK_ROOT/tmp" -mindepth 1 -delete 2>/dev/null || true
+find "$WORK_ROOT/run" -mindepth 1 -delete 2>/dev/null || true
+
+# --- 9. Упаковка нового образа -----------------------------------------------
+shopt -s nullglob
+NEW_KERNEL=("$WORK_ROOT"/boot/vmlinuz-*)
+NEW_INITRAMFS=("$WORK_ROOT"/boot/initramfs-*.img)
+shopt -u nullglob
+(( ${#NEW_KERNEL[@]} >= 1 ))    || err "В $WORK_ROOT/boot не найден vmlinuz-* — ядро не установилось?"
+(( ${#NEW_INITRAMFS[@]} >= 1 )) || err "В $WORK_ROOT/boot не найден initramfs-*.img — initramfs не сгенерирован?"
+
+# Старый откат удаляем ДО сборки нового образа: иначе на разделе /system
+# одновременно лежали бы три squashfs (current + new + prev) и 16 GiB
+# могло не хватить. Текущий образ при этом не трогаем.
+rm -f /system/rootfs-prev.squashfs /system/vmlinuz-prev /system/initramfs-prev.img
+
+log "Упаковка: $WORK_ROOT -> /system/rootfs-new.squashfs (zstd, уровень 6)..."
+rm -f /system/rootfs-new.squashfs
+mksquashfs "$WORK_ROOT" /system/rootfs-new.squashfs \
+    -comp zstd -Xcompression-level 6 -noappend -e boot
+sync
+ok "Новый образ собран: $(du -h /system/rootfs-new.squashfs | cut -f1)"
+
+# --- 10. A/B-переключение ----------------------------------------------------
+# Текущий образ НЕ удаляется: он переименовывается в *-prev (откат в GRUB),
+# новые файлы встают на место *-current. Окно переименования — миллисекунды.
+log "A/B-переключение: current -> prev, new -> current..."
+mv -f /system/rootfs-current.squashfs /system/rootfs-prev.squashfs
+mv -f /system/vmlinuz-current         /system/vmlinuz-prev
+mv -f /system/initramfs-current.img   /system/initramfs-prev.img
+mv -f /system/rootfs-new.squashfs     /system/rootfs-current.squashfs
+mv -f "${NEW_KERNEL[0]}"              /system/vmlinuz-current
+mv -f "${NEW_INITRAMFS[0]}"           /system/initramfs-current.img
+sync
+
+# --- 11. Автоочистка ---------------------------------------------------------
+log "Удаление сборочной директории $WORK_ROOT..."
+rm -rf "$WORK_ROOT"
+
+trap - ERR INT TERM
+
+echo -e "\n${GREEN}${BOLD}================================================================${NC}"
+echo -e "${GREEN}${BOLD}  ОБНОВЛЕНИЕ АТОМАРНОЙ СИСТЕМЫ УСПЕШНО ЗАВЕРШЕНО!${NC}"
+echo -e "${GREEN}${BOLD}================================================================${NC}"
+echo -e "Новый корень:  ${CYAN}/system/rootfs-current.squashfs${NC} ($(du -h /system/rootfs-current.squashfs | cut -f1))"
+echo -e "Откат:         ${CYAN}/system/rootfs-prev.squashfs${NC} (запись отката в меню GRUB)"
+echo -e "Ядро:          $(basename "${NEW_KERNEL[0]}") -> /system/vmlinuz-current"
+echo -e "Initramfs:     $(basename "${NEW_INITRAMFS[0]}") -> /system/initramfs-current.img"
+echo -e "Кэш пакетов очищен, сборочная директория удалена."
+echo -e "\n${YELLOW}${BOLD}Необходимо перезагрузить систему${NC} — новые ядро и образ активизируются только после перезагрузки."
+echo -e "Если что-то пойдёт не так: в меню GRUB есть запись отката на предыдущий образ."
