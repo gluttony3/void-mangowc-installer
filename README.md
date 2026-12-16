@@ -23,7 +23,7 @@
 ```bash
 git clone https://github.com/gluttony3/void-mangowc-installer.git
 cd void-mangowc-installer
-./install.sh
+sudo ./install.sh
 ```
 
 > Если команда `git` не найдена — сначала установите его: `xbps-install -Sy git`
