@@ -189,6 +189,17 @@ cp -a "$AB/etc/." "$WORK_ROOT/etc/"
 mkdir -p "$WORK_ROOT/usr/local/bin"
 cp -a "$AB/usr-local-bin/." "$WORK_ROOT/usr/local/bin/"
 
+# Тема GTK adw-gtk3: пакета нет ни в одном репозитории (void-packages#55072),
+# install.sh сохраняет её файлы в $AB/themes — копируем в новый корень,
+# иначе после пересборки тема adw-gtk3-dark из settings.ini пропадёт.
+if [[ -d "$AB/themes" ]]; then
+    mkdir -p "$WORK_ROOT/usr/share/themes"
+    cp -a "$AB/themes/." "$WORK_ROOT/usr/share/themes/"
+    ok "Тема adw-gtk3 восстановлена из $AB/themes"
+else
+    warn "Нет каталога $AB/themes — тема adw-gtk3 не попадёт в образ."
+fi
+
 # Точки монтирования из /etc/fstab и для chroot обязаны существовать в образе:
 # data/system — цели mount -a; home/nix/flatpak/containers/bluetooth/NM —
 # цели bind-монтирований; proc — обязателен dracut (иначе «Failed to find a

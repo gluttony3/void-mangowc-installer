@@ -311,13 +311,11 @@ echo -e "\n${BOLD}=== Выбор ядра из репозитория Neko Void 
 echo "  1) linux-cachy-void   (7.3.0) - Ядро CachyOS + headers [Рекомендуется]"
 echo "  2) linux-neko-zen     (7.2.6) - Кастомное Zen-ядро"
 echo "  3) linux-neko-rt      (7.3.0) - Real-Time ядро + headers"
-echo "  4) linux-neko-rolling (7.0)   - Rolling RT-ядро"
-read -rp "Выберите ядро [1-4, по умолчанию 1]: " KERNEL_CHOICE
+read -rp "Выберите ядро [1-3, по умолчанию 1]: " KERNEL_CHOICE
 case "${KERNEL_CHOICE:-1}" in
     1) NEKO_KERNEL_PKG="linux-cachy-void" ;;
     2) NEKO_KERNEL_PKG="linux-neko-zen" ;;
     3) NEKO_KERNEL_PKG="linux-neko-rt" ;;
-    4) NEKO_KERNEL_PKG="linux-neko-rolling" ;;
     *) NEKO_KERNEL_PKG="linux-cachy-void" ;;
 esac
 ok "Выбрано ядро: ${BOLD}$NEKO_KERNEL_PKG${NC}"
@@ -550,7 +548,7 @@ tuigreet
 niri
 xwayland-satellite
 noctalia
-helium-browser-bin
+helium-browser
 foot
 Thunar
 thunar-volman
@@ -567,7 +565,6 @@ wl-clipboard
 nwg-look
 qt5ct
 qt6ct
-adw-gtk3
 papirus-icon-theme
 terminus-font
 btop
@@ -580,6 +577,30 @@ nix
 
 log "Установка рабочего стола Niri + Noctalia и всех утилит (может занять время)..."
 xbps_safe_install xbps-install -Sy -r /mnt $DESKTOP_PKGS
+
+# --- Тема GTK adw-gtk3 (пакета в репозиториях нет) ----------------------------
+# В репозиториях Void и Neko Void пакета adw-gtk3 НЕТ (void-packages#55072),
+# поэтому тема ставится из готового релиза GitHub в /usr/share/themes.
+# Конфиги ссылаются на adw-gtk3-dark (gtk-theme-name в settings.ini), поэтому
+# в архиве обязательно должны быть обе темы.
+ADW_GTK3_URL="https://github.com/lassekongo83/adw-gtk3/releases/download/v6.5/adw-gtk3v6.5.tar.xz"
+ADW_GTK3_SHA256="a81780fadfc432be0fc3d89c4ebb41aa28e4f032d42c36f9789c57dd10cfa41c"
+ADW_TMP=$(mktemp -d)
+for _attempt in 1 2 3 4 5; do
+    if curl -fL --connect-timeout 30 --retry 5 --retry-delay 5 \
+            -o "$ADW_TMP/adw-gtk3.tar.xz" "$ADW_GTK3_URL" &&
+       echo "$ADW_GTK3_SHA256  $ADW_TMP/adw-gtk3.tar.xz" | sha256sum -c - >/dev/null 2>&1; then
+        break
+    fi
+    [[ $_attempt -eq 5 ]] && err "Не удалось скачать или проверить adw-gtk3 после 5 попыток: $ADW_GTK3_URL"
+    warn "Сбой при скачивании adw-gtk3 (попытка $_attempt/5). Повтор через 5 сек..."
+    sleep 5
+done
+mkdir -p /mnt/usr/share/themes
+tar -xJf "$ADW_TMP/adw-gtk3.tar.xz" -C /mnt/usr/share/themes
+rm -rf "$ADW_TMP"
+[[ -d /mnt/usr/share/themes/adw-gtk3-dark ]] || err "В архиве adw-gtk3 нет каталога adw-gtk3-dark — тема не установлена"
+ok "Тема adw-gtk3 установлена в /usr/share/themes"
 
 # Конфигурация dracut для атомарной загрузки.
 # ВАЖНО: файл должен существовать ДО генерации initramfs (xbps-reconfigure -fa
@@ -1325,6 +1346,17 @@ cp -a "$AB/etc/." "$WORK_ROOT/etc/"
 mkdir -p "$WORK_ROOT/usr/local/bin"
 cp -a "$AB/usr-local-bin/." "$WORK_ROOT/usr/local/bin/"
 
+# Тема GTK adw-gtk3: пакета нет ни в одном репозитории (void-packages#55072),
+# install.sh сохраняет её файлы в $AB/themes — копируем в новый корень,
+# иначе после пересборки тема adw-gtk3-dark из settings.ini пропадёт.
+if [[ -d "$AB/themes" ]]; then
+    mkdir -p "$WORK_ROOT/usr/share/themes"
+    cp -a "$AB/themes/." "$WORK_ROOT/usr/share/themes/"
+    ok "Тема adw-gtk3 восстановлена из $AB/themes"
+else
+    warn "Нет каталога $AB/themes — тема adw-gtk3 не попадёт в образ."
+fi
+
 # Точки монтирования из /etc/fstab и для chroot обязаны существовать в образе:
 # data/system — цели mount -a; home/nix/flatpak/containers/bluetooth/NM —
 # цели bind-монтирований; proc — обязателен dracut (иначе «Failed to find a
@@ -1496,12 +1528,14 @@ chmod +x /mnt/usr/local/bin/atomic-update
 ok "/usr/local/bin/atomic-update записан (запуск: doas atomic-update)"
 
 # Сохраняем всё, что нужно для пересборки/обновления образа:
-#   ключи репозиториев, конфиги репозиториев, «неизменяемые» конфиги /etc и /usr/local/bin
-mkdir -p "$AB/xbps-keys" "$AB/xbps-repos" "$AB/usr-local-bin"
+#   ключи репозиториев, конфиги репозиториев, «неизменяемые» конфиги /etc и /usr/local/bin,
+#   тему adw-gtk3 (пакета нет в репозиториях — только файлы в /usr/share/themes)
+mkdir -p "$AB/xbps-keys" "$AB/xbps-repos" "$AB/usr-local-bin" "$AB/themes"
 cp -a /mnt/var/db/xbps/keys/. "$AB/xbps-keys/"
 cp -a /mnt/etc/xbps.d/.       "$AB/xbps-repos/"
 cp -a /mnt/etc                "$AB/etc"
 cp -a /mnt/usr/local/bin/.    "$AB/usr-local-bin/"
+cp -a /mnt/usr/share/themes/. "$AB/themes/"
 
 # recipe.env: параметры установки (списки пакетов, хеши паролей из /etc/shadow, имя
 # пользователя) — чтобы можно было воспроизвести или обновить образ без установщика.
