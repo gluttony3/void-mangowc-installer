@@ -141,7 +141,9 @@ ok "Обнаружен режим загрузки: ${BOLD}$BOOT_MODE${NC}"
 # squashfs-tools нужен для mksquashfs (упаковка образа), grub/grub-x86_64-efi —
 # для grub-install прямо из live-окружения (пути вида /target_system/...).
 log "Проверяем утилиты разметки и упаковки на Live-образе..."
-LIVE_PKGS="parted gptfdisk xtools dosfstools btrfs-progs xfsprogs curl squashfs-tools"
+# unzip нужен на самом live-образе: в разделе 7 из него распаковываются
+# иконки Gruvbox-Plus (в целевую систему unzip ставится отдельно — DESKTOP_PKGS).
+LIVE_PKGS="parted gptfdisk xtools dosfstools btrfs-progs xfsprogs curl squashfs-tools unzip"
 if [[ "$BOOT_MODE" == "UEFI" ]]; then
     LIVE_PKGS="$LIVE_PKGS grub-x86_64-efi efibootmgr"
 else
@@ -548,7 +550,7 @@ tuigreet
 niri
 xwayland-satellite
 noctalia
-helium-browser
+firefox
 foot
 Thunar
 thunar-volman
@@ -565,7 +567,14 @@ wl-clipboard
 nwg-look
 qt5ct
 qt6ct
-papirus-icon-theme
+cairo-dock
+cairo-dock-plugins
+gtk-engine-murrine
+sassc
+gcc
+make
+binutils
+patch
 terminus-font
 btop
 fastfetch
@@ -578,29 +587,93 @@ nix
 log "Установка рабочего стола Niri + Noctalia и всех утилит (может занять время)..."
 xbps_safe_install xbps-install -Sy -r /mnt $DESKTOP_PKGS
 
-# --- Тема GTK adw-gtk3 (пакета в репозиториях нет) ----------------------------
-# В репозиториях Void и Neko Void пакета adw-gtk3 НЕТ (void-packages#55072),
-# поэтому тема ставится из готового релиза GitHub в /usr/share/themes.
-# Конфиги ссылаются на adw-gtk3-dark (gtk-theme-name в settings.ini), поэтому
-# в архиве обязательно должны быть обе темы.
-ADW_GTK3_URL="https://github.com/lassekongo83/adw-gtk3/releases/download/v6.5/adw-gtk3v6.5.tar.xz"
-ADW_GTK3_SHA256="a81780fadfc432be0fc3d89c4ebb41aa28e4f032d42c36f9789c57dd10cfa41c"
-ADW_TMP=$(mktemp -d)
+# --- Визуальный стек: Gruvbox GTK, Bibata, Gruvbox-Plus, тема дока Mactahoe -----
+# В репозиториях Void этих тем нет — всё скачивается с GitHub с пиннингом SHA-256.
+# Здесь только скачивание и распаковка: сборка темы GTK идёт позже, внутри
+# chroot (после раздела 8), потому что для неё нужен sassc целевой системы.
+mkdir -p /mnt/usr/share/themes /mnt/usr/share/icons /mnt/tmp
+
+# 1) Тема GTK Gruvbox (dark + кнопки в стиле macOS). Репозиторий заархивирован и
+#    релизов нет, поэтому источник пинится на закреплённый коммит; install.sh
+#    темы собирает css через sassc и создаёт каталог Gruvbox-Dark.
+GRUVBOX_URL="https://github.com/Fausto-Korpsvart/Gruvbox-GTK-Theme/archive/578cd220b5ff6e86b078a6111d26bb20ec8c733f.tar.gz"
+GRUVBOX_SHA256="f45da23a6c4123148cf8f78983e391a86c2e2ee1b7a80aa66790f148cb9619bd"
+VIS_TMP=$(mktemp -d)
 for _attempt in 1 2 3 4 5; do
     if curl -fL --connect-timeout 30 --retry 5 --retry-delay 5 \
-            -o "$ADW_TMP/adw-gtk3.tar.xz" "$ADW_GTK3_URL" &&
-       echo "$ADW_GTK3_SHA256  $ADW_TMP/adw-gtk3.tar.xz" | sha256sum -c - >/dev/null 2>&1; then
+            -o "$VIS_TMP/gruvbox-gtk.tar.gz" "$GRUVBOX_URL" &&
+       echo "$GRUVBOX_SHA256  $VIS_TMP/gruvbox-gtk.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
         break
     fi
-    [[ $_attempt -eq 5 ]] && err "Не удалось скачать или проверить adw-gtk3 после 5 попыток: $ADW_GTK3_URL"
-    warn "Сбой при скачивании adw-gtk3 (попытка $_attempt/5). Повтор через 5 сек..."
+    [[ $_attempt -eq 5 ]] && err "Не удалось скачать или проверить тему Gruvbox GTK после 5 попыток: $GRUVBOX_URL"
+    warn "Сбой при скачивании темы Gruvbox GTK (попытка $_attempt/5). Повтор через 5 сек..."
     sleep 5
 done
-mkdir -p /mnt/usr/share/themes
-tar -xJf "$ADW_TMP/adw-gtk3.tar.xz" -C /mnt/usr/share/themes
-rm -rf "$ADW_TMP"
-[[ -d /mnt/usr/share/themes/adw-gtk3-dark ]] || err "В архиве adw-gtk3 нет каталога adw-gtk3-dark — тема не установлена"
-ok "Тема adw-gtk3 установлена в /usr/share/themes"
+tar -xzf "$VIS_TMP/gruvbox-gtk.tar.gz" -C /mnt/tmp
+GRUVBOX_SRC="/mnt/tmp/Gruvbox-GTK-Theme-578cd220b5ff6e86b078a6111d26bb20ec8c733f"
+[[ -f "$GRUVBOX_SRC/themes/install.sh" ]] || err "Архив Gruvbox GTK не содержит themes/install.sh"
+
+# 2) Курсоры Bibata Modern Ice (релиз GitHub)
+BIBATA_URL="https://github.com/ful1e5/Bibata_Cursor/releases/download/v2.0.7/Bibata-Modern-Ice.tar.xz"
+BIBATA_SHA256="a68cae60c4dc706350e194ebc91c5fe48bc7bc9d59e119555834a2a7ee5078ef"
+for _attempt in 1 2 3 4 5; do
+    if curl -fL --connect-timeout 30 --retry 5 --retry-delay 5 \
+            -o "$VIS_TMP/bibata.tar.xz" "$BIBATA_URL" &&
+       echo "$BIBATA_SHA256  $VIS_TMP/bibata.tar.xz" | sha256sum -c - >/dev/null 2>&1; then
+        break
+    fi
+    [[ $_attempt -eq 5 ]] && err "Не удалось скачать или проверить курсоры Bibata после 5 попыток: $BIBATA_URL"
+    warn "Сбой при скачивании курсоров Bibata (попытка $_attempt/5). Повтор через 5 сек..."
+    sleep 5
+done
+tar -xJf "$VIS_TMP/bibata.tar.xz" -C /mnt/usr/share/icons
+[[ -d /mnt/usr/share/icons/Bibata-Modern-Ice ]] || err "В архиве Bibata нет каталога Bibata-Modern-Ice"
+
+# 3) Иконки Gruvbox Plus (релиз GitHub; светлый вариант сразу удаляем)
+ICONS_URL="https://github.com/SylEleuth/gruvbox-plus-icon-pack/releases/download/v6.7.0/gruvbox-plus-icon-pack-6.7.0.zip"
+ICONS_SHA256="107ae9cadc473f81aaea88e06a24bcb8cacd41af3bb75d81d0d5e19f0babd7d9"
+for _attempt in 1 2 3 4 5; do
+    if curl -fL --connect-timeout 30 --retry 5 --retry-delay 5 \
+            -o "$VIS_TMP/gruvbox-plus.zip" "$ICONS_URL" &&
+       echo "$ICONS_SHA256  $VIS_TMP/gruvbox-plus.zip" | sha256sum -c - >/dev/null 2>&1; then
+        break
+    fi
+    [[ $_attempt -eq 5 ]] && err "Не удалось скачать или проверить иконки Gruvbox Plus после 5 попыток: $ICONS_URL"
+    warn "Сбой при скачивании иконок Gruvbox Plus (попытка $_attempt/5). Повтор через 5 сек..."
+    sleep 5
+done
+unzip -qo "$VIS_TMP/gruvbox-plus.zip" -d /mnt/usr/share/icons
+rm -rf /mnt/usr/share/icons/Gruvbox-Plus-Light
+[[ -d /mnt/usr/share/icons/Gruvbox-Plus-Dark ]] || err "В архиве Gruvbox Plus нет каталога Gruvbox-Plus-Dark"
+
+# 4) Тема дока Cairo-Dock Mactahoe-dark (пакета cairo-dock-themes в Void нет).
+#    Распаковывается в /mnt/tmp — в домашнюю папку переносится в разделе 9.
+MACTAHOE_URL="https://raw.githubusercontent.com/jereate/Cairo-dock-theme-Mactahoe-dark/main/Mactahoe%20dark%20dock%20cairo-dock.tar.gz"
+MACTAHOE_SHA256="bc3b2e8292c0f55dde2afdcc2860d7d5da4e477f6a4fc919832ac448617914c4"
+for _attempt in 1 2 3 4 5; do
+    if curl -fL --connect-timeout 30 --retry 5 --retry-delay 5 \
+            -o "$VIS_TMP/mactahoe.tar.gz" "$MACTAHOE_URL" &&
+       echo "$MACTAHOE_SHA256  $VIS_TMP/mactahoe.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
+        break
+    fi
+    [[ $_attempt -eq 5 ]] && err "Не удалось скачать или проверить тему дока Mactahoe после 5 попыток: $MACTAHOE_URL"
+    warn "Сбой при скачивании темы дока Mactahoe (попытка $_attempt/5). Повтор через 5 сек..."
+    sleep 5
+done
+mkdir -p /mnt/tmp/mactahoe
+tar -xzf "$VIS_TMP/mactahoe.tar.gz" -C /mnt/tmp/mactahoe
+# В архиве один корневой каталог (в имени — пробелы), поэтому не используем
+# find|head: из-за pipefail SIGPIPE от head мог бы аварийно завершить скрипт.
+MACTAHOE_SRC=""
+for _d in /mnt/tmp/mactahoe/*/; do
+    [[ -d "$_d" ]] || continue
+    MACTAHOE_SRC="${_d%/}"
+    break
+done
+[[ -n "$MACTAHOE_SRC" && -f "$MACTAHOE_SRC/cairo-dock.conf" ]] || err "В архиве Mactahoe нет cairo-dock.conf"
+rm -rf "$VIS_TMP"
+
+ok "Скачано: исходники темы Gruvbox GTK, курсоры Bibata, иконки Gruvbox-Plus, тема дока Mactahoe"
 
 # Конфигурация dracut для атомарной загрузки.
 # ВАЖНО: файл должен существовать ДО генерации initramfs (xbps-reconfigure -fa
@@ -841,14 +914,27 @@ if ! grep -qE "^${USERNAME}:\\\$6\\\$" /mnt/etc/shadow; then
     err "Не удалось записать SHA-512 пароль для $USERNAME в /mnt/etc/shadow!"
 fi
 
+# --- Сборка темы Gruvbox GTK внутри chroot ------------------------------------
+# Исходники скачаны в разделе 7 в /mnt/tmp; сборка идёт sassc-ом целевой системы
+# (пакет sassc входит в DESKTOP_PKGS). Результат — /usr/share/themes/Gruvbox-Dark
+# с вариантами gtk-2.0/gtk-3.0/gtk-4.0 (кнопки окон в стиле macOS — флаг --tweaks).
+log "Сборка темы Gruvbox GTK (dark + кнопки macOS) внутри chroot..."
+xchroot /mnt bash "/tmp/Gruvbox-GTK-Theme-578cd220b5ff6e86b078a6111d26bb20ec8c733f/themes/install.sh" \
+    --tweaks macos -c dark
+[[ -d /mnt/usr/share/themes/Gruvbox-Dark ]] || \
+    err "Каталог Gruvbox-Dark не появился в /usr/share/themes — сборка темы не удалась"
+rm -rf "/mnt/tmp/Gruvbox-GTK-Theme-578cd220b5ff6e86b078a6111d26bb20ec8c733f"
+ok "Тема Gruvbox-Dark собрана и установлена в /usr/share/themes"
+
 # ==============================================================================
 # 9. ПОЛЬЗОВАТЕЛЬСКИЕ КОНФИГИ (NIRI, NOCTALIA, FISH, NIXGL, FLATPAK, ТЕМЫ)
 # ==============================================================================
 log "Генерация пользовательских конфигов для $USERNAME..."
 USER_HOME="/mnt/home/$USERNAME"
 
-mkdir -p "$USER_HOME/.config/"{niri,fish,nixpkgs,gtk-3.0,gtk-4.0,qt5ct,qt6ct,environment.d}
+mkdir -p "$USER_HOME/.config/"{niri,fish,nixpkgs,gtk-2.0,gtk-3.0,gtk-4.0,qt5ct,qt6ct,environment.d,cairo-dock,noctalia}
 mkdir -p "$USER_HOME/.local/"{bin,share/applications}
+mkdir -p "$USER_HOME/wallpapers"
 
 # Конфиг Niri: окружение, автозапуск (Noctalia, звук, polkit, portale) и горячие клавиши.
 # Содержимое проверено настоящим валидатором `niri validate` на пакете niri из репозитория.
@@ -879,6 +965,8 @@ environment {
     XDG_SESSION_TYPE "wayland"
     XDG_SESSION_DESKTOP "niri"
     _JAVA_AWT_WM_NONREPARENTING "1"
+    XCURSOR_THEME "Bibata-Modern-Ice"
+    XCURSOR_SIZE "24"
     XDG_DATA_DIRS "@USER_HOME@/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share:/usr/share"
 }
 
@@ -892,6 +980,8 @@ workspace "4"
 // === АВТОЗАПУСК ОКРУЖЕНИЯ ===
 spawn-at-startup "/usr/libexec/polkit-gnome-authentication-agent-1"
 spawn-at-startup "noctalia"
+// Док с темой Mactahoe-dark (конфиг: ~/.config/cairo-dock)
+spawn-at-startup "cairo-dock"
 spawn-at-startup "pipewire"
 spawn-at-startup "pipewire-pulse"
 spawn-at-startup "wireplumber"
@@ -1041,6 +1131,8 @@ OZONE_PLATFORM=wayland
 ECORE_EVAS_ENGINE=wayland_egl
 ELM_ENGINE=wayland_egl
 _JAVA_AWT_WM_NONREPARENTING=1
+XCURSOR_THEME=Bibata-Modern-Ice
+XCURSOR_SIZE=24
 EOF
 
 for _flags in electron-flags.conf chromium-flags.conf chrome-flags.conf code-flags.conf; do
@@ -1054,6 +1146,7 @@ done
 cat >> "$USER_HOME/.bashrc" <<'EOF'
 
 export PATH="$HOME/.local/bin:$PATH"
+export PATH="/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:$PATH"
 
 # Запуск Fish только в интерактивном терминале (не ломает greetd и /etc/profile)
 if [[ $- == *i* ]] && [[ -z "$FISH_VERSION" ]] && command -v fish >/dev/null 2>&1; then
@@ -1064,10 +1157,12 @@ EOF
 cat > "$USER_HOME/.config/fish/config.fish" <<'EOF'
 set -g fish_greeting ""
 
-# Пути для локальных скриптов, Nix и Flatpak
+# Пути для локальных скриптов, Nix, Flatpak и Homebrew
 fish_add_path -g ~/.local/bin
 fish_add_path -g ~/.nix-profile/bin
 fish_add_path -g /nix/var/nix/profiles/default/bin
+fish_add_path -g /home/linuxbrew/.linuxbrew/bin
+fish_add_path -g /home/linuxbrew/.linuxbrew/sbin
 
 set -gx XDG_DATA_DIRS "$HOME/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:$HOME/.nix-profile/share:/usr/local/share:/usr/share"
 set -gx QT_QPA_PLATFORMTHEME qt6ct
@@ -1097,14 +1192,99 @@ cat > "$USER_HOME/.config/nixpkgs/config.nix" <<'EOF'
 EOF
 ln -sf "$USER_HOME/.nix-profile/share/applications" "$USER_HOME/.local/share/applications/nix-env"
 
-# Стартовая тёмная тема GTK (тема, иконки и курсор меняются через nwg-look)
+# Стартовый вид: тема Gruvbox-Dark (dark + кнопки macOS), иконки Gruvbox-Plus-Dark,
+# курсор Bibata Modern Ice (всё это меняется через nwg-look)
 cat > "$USER_HOME/.config/gtk-3.0/settings.ini" <<'EOF'
 [Settings]
-gtk-theme-name=adw-gtk3-dark
-gtk-icon-theme-name=Papirus-Dark
+gtk-theme-name=Gruvbox-Dark
+gtk-icon-theme-name=Gruvbox-Plus-Dark
+gtk-cursor-theme-name=Bibata-Modern-Ice
+gtk-cursor-theme-size=24
 gtk-application-prefer-dark-theme=1
 EOF
 cp "$USER_HOME/.config/gtk-3.0/settings.ini" "$USER_HOME/.config/gtk-4.0/settings.ini"
+
+# GTK2: та же тема (движок gtk-engine-murrine входит в DESKTOP_PKGS)
+cat > "$USER_HOME/.config/gtk-2.0/gtkrc" <<'EOF'
+gtk-theme-name="Gruvbox-Dark"
+gtk-icon-theme-name="Gruvbox-Plus-Dark"
+EOF
+
+# GTK4/libadwaita: приложения читают тему из ~/.config/gtk-4.0 — кладём туда
+# симлинки на файлы установленной темы (то же делает install.sh темы с флагом -l)
+for _f in gtk.css gtk-dark.css assets windows-assets; do
+    if [[ -e "/mnt/usr/share/themes/Gruvbox-Dark/gtk-4.0/$_f" ]]; then
+        ln -sf "/usr/share/themes/Gruvbox-Dark/gtk-4.0/$_f" "$USER_HOME/.config/gtk-4.0/$_f"
+    fi
+done
+
+# Обои по умолчанию — в отдельной папке ~/wallpapers (дом живёт на /data,
+# поэтому папка с обоями переживает пересборки образа)
+WALLPAPER_URL="https://gruvbox-wallpapers.pages.dev/wallpapers/anime/wallhaven-2e2xyx.jpg"
+WALLPAPER_SHA256="985a787fd58e0497180d98e453b41620fefddfef15854e93ade92e203a5281ff"
+for _attempt in 1 2 3 4 5; do
+    if curl -fL --connect-timeout 30 --retry 5 --retry-delay 5 \
+            -o "$USER_HOME/wallpapers/wallhaven-2e2xyx.jpg" "$WALLPAPER_URL" &&
+       echo "$WALLPAPER_SHA256  $USER_HOME/wallpapers/wallhaven-2e2xyx.jpg" | sha256sum -c - >/dev/null 2>&1; then
+        break
+    fi
+    [[ $_attempt -eq 5 ]] && err "Не удалось скачать обои после 5 попыток: $WALLPAPER_URL"
+    warn "Сбой при скачивании обоев (попытка $_attempt/5). Повтор через 5 сек..."
+    sleep 5
+done
+ok "Обои сохранены: ~/wallpapers/wallhaven-2e2xyx.jpg"
+
+# Noctalia: обои по умолчанию + папка, которую листает пикер (конфиги пользователя
+# читаются из ~/.config/noctalia/*.toml и имеют приоритет над GUI-настройками)
+cat > "$USER_HOME/.config/noctalia/config.toml" <<'EOF'
+# Конфиг сгенерирован void-mangowc-installer
+[wallpaper]
+enabled = true
+fill_mode = "crop"
+directory = "~/wallpapers"
+
+[wallpaper.default]
+path = "~/wallpapers/wallhaven-2e2xyx.jpg"
+EOF
+
+# Cairo-Dock: активируем тему Mactahoe-dark (архив скачан в разделе 7).
+# current_theme — «рабочая копия» конфига дока (её читает запущенный док),
+# themes/ — копия для повторного применения через Themes manager.
+mkdir -p "$USER_HOME/.config/cairo-dock/themes"
+cp -a "$MACTAHOE_SRC" "$USER_HOME/.config/cairo-dock/themes/Mactahoe-dark"
+cp -a "$MACTAHOE_SRC" "$USER_HOME/.config/cairo-dock/current_theme"
+
+# Лаунчеры темы: почти у всех в архиве пустой Exec — оставляем только те, чей
+# Exec заполнен и чья программа есть в целевой системе (thunar входит в образ,
+# для него Exec проставляется вручную).
+for _dir in "$USER_HOME/.config/cairo-dock/current_theme" \
+            "$USER_HOME/.config/cairo-dock/themes/Mactahoe-dark"; do
+    sed -i 's/^Exec=[[:space:]]*$/Exec=thunar/' "$_dir/launchers/01thunar.desktop" 2>/dev/null || true
+    for _l in "$_dir/launchers/"*.desktop; do
+        [[ -e "$_l" ]] || continue
+        # awk читает файл напрямую (без pipe): при head|sed из-за pipefail
+        # SIGPIPE мог бы аварийно завершить скрипт на нестандартном .desktop
+        _exec=$(awk '/^Exec=/{ sub(/^Exec=[[:space:]]*/, ""); print $1; exit }' "$_l")
+        if [[ -z "$_exec" ]] || ! xchroot /mnt sh -c "command -v '$_exec'" >/dev/null 2>&1; then
+            rm -f "$_l"
+        fi
+    done
+done
+
+# Глобальный конфиг дока: без него при первом запуске появятся диалоги (выбор
+# OpenGL, приветствие, предупреждение о Wayland). last version=3.6.2 совпадает
+# с версией пакета cairo-dock — «первичная настройка» и changelog не запустятся;
+# started_on_wayland=true гасит разовое предупреждение о Wayland.
+cat > "$USER_HOME/.config/cairo-dock/.cairo-dock" <<'EOF'
+[Launch]
+last version=3.6.2
+default backend=cairo
+started_on_wayland=true
+cd session=true
+
+[Gui]
+mode=0
+EOF
 
 # Возвращаем права владельца пользователю на всю домашнюю папку перед установкой пользовательских утилит
 xchroot /mnt chown -R "$USERNAME:$USERNAME" "/home/$USERNAME"
@@ -1116,6 +1296,42 @@ xchroot /mnt flatpak remote-add --if-not-exists flathub https://dl.flathub.org/r
 log "Установка GUI-конфигуратора NiriMod..."
 xchroot /mnt su - "$USERNAME" -c 'export PATH="$HOME/.local/bin:$PATH"; for _i in 1 2 3 4 5; do curl -sSL https://raw.githubusercontent.com/srinivasr/nirimod/main/install.sh | bash -s -- --install --skip-deps && break; sleep 5; done' \
     || warn "Не удалось установить NiriMod сейчас — можно установить позже вручную."
+
+# --- Homebrew (Linuxbrew) ------------------------------------------------------
+# Официальный установщик запрещает запуск от root — обходим это маркером
+# контейнера /.dockerenv (файл временный, удаляется сразу после установки).
+# Префикс /home/linuxbrew создаём заранее: без этого установщик потребует sudo
+# (в образе его нет — только doas). Каталог /home живёт на /data, поэтому
+# Homebrew переживает пересборки образа. PATH прописывается в fish, bashrc и
+# /etc/profile.d ниже.
+log "Установка Homebrew (Linuxbrew)..."
+mkdir -p /mnt/home/linuxbrew
+touch /mnt/.dockerenv
+for _attempt in 1 2 3 4 5; do
+    if xchroot /mnt env NONINTERACTIVE=1 USER=root HOME=/root \
+            /bin/bash -c 'curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh | bash'; then
+        break
+    fi
+    [[ $_attempt -eq 5 ]] && err "Не удалось установить Homebrew после 5 попыток."
+    warn "Сбой установки Homebrew (попытка $_attempt/5). Повтор через 10 сек..."
+    sleep 10
+done
+rm -f /mnt/.dockerenv
+[[ -x /mnt/home/linuxbrew/.linuxbrew/bin/brew ]] || \
+    err "Homebrew установился не до конца: нет /home/linuxbrew/.linuxbrew/bin/brew"
+chown -R "$USERNAME:$USERNAME" /mnt/home/linuxbrew
+if xchroot /mnt su - "$USERNAME" -c 'export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"; brew --version' >/dev/null 2>&1; then
+    ok "Homebrew установлен в /home/linuxbrew/.linuxbrew и запускается от пользователя $USERNAME"
+else
+    warn "brew --version не прошёл — проверьте Homebrew вручную после установки"
+fi
+
+# PATH Homebrew для всех шеллов (файл попадает в образ, /etc неизменяемый)
+mkdir -p /mnt/etc/profile.d
+cat > /mnt/etc/profile.d/homebrew.sh <<'EOF'
+# Homebrew (Linuxbrew)
+export PATH="/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:$PATH"
+EOF
 
 # ==============================================================================
 # 10. БАЗА ДЛЯ ОБНОВЛЕНИЙ: /data/atomic-builder
@@ -1346,15 +1562,23 @@ cp -a "$AB/etc/." "$WORK_ROOT/etc/"
 mkdir -p "$WORK_ROOT/usr/local/bin"
 cp -a "$AB/usr-local-bin/." "$WORK_ROOT/usr/local/bin/"
 
-# Тема GTK adw-gtk3: пакета нет ни в одном репозитории (void-packages#55072),
-# install.sh сохраняет её файлы в $AB/themes — копируем в новый корень,
-# иначе после пересборки тема adw-gtk3-dark из settings.ini пропадёт.
+# Темы GTK и иконки/курсоры, которых нет в репозиториях (Gruvbox GTK собран из
+# исходников, Gruvbox-Plus-Dark и Bibata-Modern-Ice скачаны с GitHub):
+# install.sh сохраняет их в $AB/themes и $AB/icons — копируем в новый корень,
+# иначе после пересборки темы и иконки из settings.ini пропадут.
 if [[ -d "$AB/themes" ]]; then
     mkdir -p "$WORK_ROOT/usr/share/themes"
     cp -a "$AB/themes/." "$WORK_ROOT/usr/share/themes/"
-    ok "Тема adw-gtk3 восстановлена из $AB/themes"
+    ok "Темы GTK восстановлены из $AB/themes"
 else
-    warn "Нет каталога $AB/themes — тема adw-gtk3 не попадёт в образ."
+    warn "Нет каталога $AB/themes — темы GTK не попадут в образ."
+fi
+if [[ -d "$AB/icons" ]]; then
+    mkdir -p "$WORK_ROOT/usr/share/icons"
+    cp -a "$AB/icons/." "$WORK_ROOT/usr/share/icons/"
+    ok "Иконки и курсоры восстановлены из $AB/icons"
+else
+    warn "Нет каталога $AB/icons — иконки/курсоры не попадут в образ."
 fi
 
 # Точки монтирования из /etc/fstab и для chroot обязаны существовать в образе:
@@ -1529,13 +1753,19 @@ ok "/usr/local/bin/atomic-update записан (запуск: doas atomic-updat
 
 # Сохраняем всё, что нужно для пересборки/обновления образа:
 #   ключи репозиториев, конфиги репозиториев, «неизменяемые» конфиги /etc и /usr/local/bin,
-#   тему adw-gtk3 (пакета нет в репозиториях — только файлы в /usr/share/themes)
-mkdir -p "$AB/xbps-keys" "$AB/xbps-repos" "$AB/usr-local-bin" "$AB/themes"
+#   тему Gruvbox GTK (собрана из исходников — пакета в репозиториях нет),
+#   иконки Gruvbox-Plus и курсоры Bibata (скачаны с GitHub)
+mkdir -p "$AB/xbps-keys" "$AB/xbps-repos" "$AB/usr-local-bin" "$AB/themes" "$AB/icons"
 cp -a /mnt/var/db/xbps/keys/. "$AB/xbps-keys/"
 cp -a /mnt/etc/xbps.d/.       "$AB/xbps-repos/"
 cp -a /mnt/etc                "$AB/etc"
 cp -a /mnt/usr/local/bin/.    "$AB/usr-local-bin/"
 cp -a /mnt/usr/share/themes/. "$AB/themes/"
+for _ico in Gruvbox-Plus-Dark Bibata-Modern-Ice; do
+    if [[ -d "/mnt/usr/share/icons/$_ico" ]]; then
+        cp -a "/mnt/usr/share/icons/$_ico" "$AB/icons/"
+    fi
+done
 
 # recipe.env: параметры установки (списки пакетов, хеши паролей из /etc/shadow, имя
 # пользователя) — чтобы можно было воспроизвести или обновить образ без установщика.
@@ -1713,7 +1943,9 @@ echo -e "Откат: при наличии /system/rootfs-prev.squashfs в GRUB 
 echo -e "\nПосле перезагрузки:"
 echo -e "  1. Вы автоматически попадете в сессию Niri + Noctalia (без всплывающих окон)."
 echo -e "  2. Горячие клавиши: ${CYAN}Super+T${NC} (терминал foot), ${CYAN}Super+1..4${NC} (рабочие столы), ${CYAN}Super+колесико${NC} (столы колесиком), ${CYAN}Super+D${NC} (лаунчер Noctalia), ${CYAN}Super+E${NC} (выход), ${CYAN}Print${NC} (скриншот)."
-echo -e "  3. Для настройки Niri используйте ${CYAN}nirimod${NC}, для тем/иконок/курсоров — ${CYAN}nwg-look${NC} или ${CYAN}qt6ct${NC}.\n"
+echo -e "  3. Для настройки Niri используйте ${CYAN}nirimod${NC}, для тем/иконок/курсоров — ${CYAN}nwg-look${NC} или ${CYAN}qt6ct${NC}."
+echo -e "  4. Обои лежат в ${CYAN}~/wallpapers${NC}; док Cairo-Dock (тема Mactahoe-dark) стартует вместе с сессией."
+echo -e "  5. Homebrew уже настроен: ${CYAN}brew install <формула>${NC} (PATH прописан в шеллах).\n"
 
 read -rp "Перезагрузить компьютер прямо сейчас? [Y/n]: " REBOOT_NOW
 if [[ "${REBOOT_NOW,,}" != "n" ]]; then
