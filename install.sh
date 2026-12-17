@@ -1319,7 +1319,9 @@ done
 rm -f /mnt/.dockerenv
 [[ -x /mnt/home/linuxbrew/.linuxbrew/bin/brew ]] || \
     err "Homebrew установился не до конца: нет /home/linuxbrew/.linuxbrew/bin/brew"
-chown -R "$USERNAME:$USERNAME" /mnt/home/linuxbrew
+# chown обязан идти через xchroot: на live-системе пользователя $USERNAME нет
+# (set -e на «invalid user» раньше убивал установку на этом месте)
+xchroot /mnt chown -R "$USERNAME:$USERNAME" /home/linuxbrew
 if xchroot /mnt su - "$USERNAME" -c 'export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"; brew --version' >/dev/null 2>&1; then
     ok "Homebrew установлен в /home/linuxbrew/.linuxbrew и запускается от пользователя $USERNAME"
 else
