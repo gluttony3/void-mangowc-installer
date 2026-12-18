@@ -31,6 +31,26 @@ sudo ./install.sh
 
 ---
 
+## 🎨 Вид по умолчанию
+
+Всё ставится во время установки (темы и иконки живут в squashfs и переживают
+пересборки образа через сохранение в `/data/atomic-builder`):
+
+| Компонент | Источник |
+|---|---|
+| Тема GTK **Gruvbox-Dark** (тёмная, кнопки окон в стиле macOS) | сборка из исходников [Gruvbox-GTK-Theme](https://github.com/Fausto-Korpsvart/Gruvbox-GTK-Theme) (`sassc`) |
+| Иконки **Gruvbox-Plus-Dark** | [gruvbox-plus-icon-pack](https://github.com/SylEleuth/gruvbox-plus-icon-pack) |
+| Курсоры **Bibata Modern Ice** (24 px) | [Bibata_Cursor](https://github.com/ful1e5/Bibata_Cursor) |
+| Док **Cairo-Dock** (автозапуск в Niri) с темой **Mactahoe-dark** | [Cairo-dock-theme-Mactahoe-dark](https://github.com/jereate/Cairo-dock-theme-Mactahoe-dark) |
+| Обои **wallhaven-2e2xyx** в отдельной папке `~/wallpapers` (их листает пикер Noctalia) | [gruvbox-wallpapers](https://gruvbox-wallpapers.pages.dev) |
+| Пакетный менеджер **Homebrew** (`brew install <формула>`) | [Homebrew/install](https://github.com/Homebrew/install), префикс `/home/linuxbrew/.linuxbrew` |
+
+Настройки прописаны в `~/.config/gtk-3.0/settings.ini` (и `gtk-4.0`/`gtk-2.0`) —
+меняются через **nwg-look**. PATH Homebrew добавлен в fish, `~/.bashrc` и
+`/etc/profile.d/homebrew.sh`.
+
+---
+
 ## 💾 Атомарная схема установки
 
 Скрипт размечает диск в **GPT** (работает и на UEFI, и на Legacy BIOS):
